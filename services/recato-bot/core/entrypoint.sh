@@ -55,6 +55,16 @@ if [ ! -f "$BROWSER_UTILS" ]; then
   (cd /app/recato-bot/core && node build-browser-utils.js) || echo "[Entrypoint] Failed to regenerate browser-utils.global.js"
 fi
 
+# Clear any stale Chromium SingletonLock left by a crashed/killed prior bot. Chromium
+# refuses launchPersistentContext while the lock exists (exit 21) even though the locking
+# process is long gone; the bot's own cleanStaleLocks misses cross-hostname locks (the
+# "in use ... on another computer" case). Runs before BOTH meeting + browser_session
+# launch, against the bind-mounted profile, so every bot self-heals on start.
+if [ -d /tmp/browser-data ]; then
+  echo "[entrypoint] clearing stale Chromium Singleton locks in /tmp/browser-data"
+  rm -f /tmp/browser-data/Singleton* 2>/dev/null || true
+fi
+
 # --- Remote Browser: VNC stack for browser session mode ---
 # Extract mode from BOT_CONFIG JSON (defaults to "meeting" if not set)
 BOT_MODE=$(echo "$BOT_CONFIG" | node -e "try{const c=JSON.parse(require('fs').readFileSync('/dev/stdin','utf8'));console.log(c.mode||'meeting')}catch{console.log('meeting')}" 2>/dev/null || echo "meeting")
