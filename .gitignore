@@ -1,0 +1,23 @@
+# deps / build
+node_modules/
+**/node_modules/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# env / secrets
+.env
+.env.local
+*.key
+
+# runtime / data (stateless — nothing should persist, but ignore stray local state)
+/data/
+browser-data/
+*.log
+
+# OS
+.DS_Store

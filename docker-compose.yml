@@ -1,0 +1,30 @@
+# capture — local dev stack. Stateless: redis (transient buffer) + runtime-api (spawns the bot).
+# NOTE: the exact bot-image wiring (runtime-api profiles.yaml BROWSER_IMAGE, process vs docker
+# backend) is inherited from Recato and needs a verified build/run pass — see README "Status".
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]   # in-RAM only, no persistence
+    ports:
+      - "6379:6379"
+
+  runtime-api:
+    build:
+      context: ./services/runtime-api
+    depends_on:
+      - redis
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      ORCHESTRATOR_BACKEND: ${ORCHESTRATOR_BACKEND:-docker}
+      PROFILES_PATH: profiles.yaml
+      HOST: 0.0.0.0
+      PORT: 8090
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # docker backend spawns bot containers
+    ports:
+      - "8090:8090"
+    restart: unless-stopped
+
+  # The bot is spawned BY runtime-api (not a long-running compose service).
+  # Build its image so runtime-api can launch it:
+  #   make build-bot   ->   capture/recato-bot:local   (wire as BROWSER_IMAGE in profiles.yaml)
