@@ -1,0 +1,48 @@
+# capture on Phala dstack (Intel TDX) — confidential, STATELESS deploy (P5).
+#
+# Leaner than Recato's bundle: bot (child PROCESS of runtime-api) + redis only.
+# NO postgres / gateway / dashboard / meeting-api — capture persists nothing; it
+# streams segments to Redis and audio to Conclave, which is the sole TEE store.
+# The only thing on disk is the warmed Google profile, on an encrypted volume
+# sealed to the CVM's attestation (dstack encrypts disk-at-rest by default), so
+# the warmed session NEVER LEAVES the TEE. No S3/MinIO.
+#
+# BEFORE DEPLOYING:
+#  1. Build the bot + runtime-api images for linux/amd64 (TDX is x86) and push.
+#  2. Pin both images by @sha256:<digest> (attestation measures this compose).
+#  3. Provide SECRET env (TRANSCRIPTION_SERVICE_TOKEN, CONCLAVE_* secrets) as
+#     dstack ENCRYPTED env — never inline.
+#  4. AFTER deploy: warm the Google account ONCE inside the CVM (browser-session
+#     login); the profile lands on the `browser-data` volume, encrypted, in-TEE.
+services:
+  redis:
+    image: redis:7-alpine   # pin → @sha256:<digest>
+    command: ["redis-server", "--save", "", "--appendonly", "no"]   # in-RAM only
+    restart: unless-stopped
+
+  runtime-api:
+    image: prakharojha/capture-runtime-api:TODO@sha256:TODO   # amd64, pin by digest
+    depends_on:
+      - redis
+    shm_size: 2gb                                   # headless Chrome (bot is a child process)
+    environment:
+      IN_TEE: "true"                                # enables dstack sealed-key / attestation paths
+      REDIS_URL: redis://redis:6379/0
+      ORCHESTRATOR_BACKEND: process                 # bot runs in-CVM → warmed profile stays sealed
+      # --- ASR → NEAR Cloud Private Whisper (itself a TEE) ---
+      TRANSCRIPTION_SERVICE_URL: ${TRANSCRIPTION_SERVICE_URL}
+      TRANSCRIPTION_SERVICE_TOKEN: ${TRANSCRIPTION_SERVICE_TOKEN}   # SECRET (dstack-encrypted)
+      TRANSCRIPTION_MODEL: ${TRANSCRIPTION_MODEL}
+      # --- bot → Conclave (Conclave passes per-launch; defaults here) ---
+      CONCLAVE_CALLBACK_URL: ${CONCLAVE_CALLBACK_URL}
+      # recordingUploadUrl (→ Conclave /api/capture/audio-chunk) is set per-launch.
+    volumes:
+      - browser-data:/tmp/browser-data              # ⭐ warmed Google profile — encrypted, sealed to attestation
+    # No public ports: Conclave reaches runtime-api over the private dstack network.
+    restart: unless-stopped
+
+volumes:
+  browser-data:        # warmed Google session — encrypted CVM disk, sealed to attestation
+# TODO (P5 remaining): TLS on the Conclave↔runtime-api hop; /attestation endpoint
+# reusing FPM/fpm/enclave.py::get_attestation_quote so Conclave can verify this CVM
+# before trusting it; pin real image digests; same TDX treatment for the diarization CVM.
