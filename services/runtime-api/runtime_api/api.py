@@ -433,3 +433,11 @@ async def health(request: Request):
     containers = await state.list_containers(redis)
     running = sum(1 for c in containers if c.get("status") == "running")
     return {"status": "ok", "containers": len(containers), "running": running}
+
+
+@router.get("/attestation")
+async def attestation(nonce: str = ""):
+    """TDX attestation quote (P5) — a client (Conclave) verifies this capture CVM
+    is the real, unmodified enclave before routing meetings to it. Stub outside a TEE."""
+    from runtime_api.enclave import get_attestation_quote
+    return {"quote": get_attestation_quote(nonce)}

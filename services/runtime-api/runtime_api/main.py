@@ -146,8 +146,8 @@ class APIKeyMiddleware(BaseHTTPMiddleware):
     """Simple API key validation from X-API-Key header."""
 
     async def dispatch(self, request: Request, call_next):
-        # Skip auth for health endpoint
-        if request.url.path in ("/health", "/docs", "/openapi.json"):
+        # Skip auth for health + attestation (verification must work before trust)
+        if request.url.path in ("/health", "/attestation", "/docs", "/openapi.json"):
             return await call_next(request)
 
         # Skip auth if no API keys configured (dev mode)
