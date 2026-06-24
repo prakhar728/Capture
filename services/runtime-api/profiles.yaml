@@ -44,6 +44,11 @@ profiles:
       FPM_TOKEN: "${FPM_TOKEN}"
       TTS_SERVICE_URL: "${TTS_SERVICE_URL}"
       INTERNAL_API_SECRET: "${INTERNAL_API_SECRET}"
+    # Warmed Google profile bound into the bot (docker backend → host_config Binds).
+    # BOT_PROFILE_DIR is set on runtime-api (host path); without a warmed profile the
+    # bot runs anonymous Chromium and Meet's anti-bot flags it. ⚠️ run-pass unverified.
+    mounts:
+      - "${BOT_PROFILE_DIR}:/tmp/browser-data"
     ports:
       "9222/tcp": {}         # CDP debug port
 
