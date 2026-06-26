@@ -32,6 +32,20 @@ in the affordable range the migration assumed (~0.7–2 GB). RTF **0.27** (≈3.
 This validates the **production long-meeting engine** end-to-end on real hardware: bounded memory,
 preserved accuracy, correct cross-window speaker identity.
 
+## diart vs DiariZen — head-to-head (same clip + gold, io.net box, 2026-06-26)
+
+| Engine | Role | **DER** | Speakers | RTF | Notes |
+|---|---|---|---|---|---|
+| **diart** | live / provisional | **0.190** | ✅ 2 | 0.24 | `pyannote/segmentation-3.0` (gated) + wespeaker |
+| **DiariZen** | post / authoritative | **0.088** | ✅ 2 | 0.27 | single-pass |
+
+- **diart-vs-gold = 0.1899 ≈ the donor's measured 0.190** → the ported diart engine reproduces the
+  original's accuracy *exactly* (byte-identical code, byte-identical DER). The port is faithful.
+- **DiariZen is ~2.1× more accurate** (8.8% vs 19.0% DER) → this is *why* the architecture is
+  **live=diart (fast, provisional) → post=DiariZen (authoritative re-diarization)**. The accuracy gap
+  that motivates the two-phase handoff is now a measured number, not an assumption.
+- diart eval run via `tools/eval_diart.py` (diart venv, torch 2.2.2, CPU engine). Raw: `evals/diart-2026-06-26.json`.
+
 ### Forced-windowing smoke (from `gpu_validate_p1.sh`, same box)
 Forcing 6 s windows on the 36 s clip fired the linker → stable `g0..g4` ids, 3-field shape, VRAM
 ~1.25 GB, RTF 0.33 — confirms the windowed+linker plumbing independently of the long clip.

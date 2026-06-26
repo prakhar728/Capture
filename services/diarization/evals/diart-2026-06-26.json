@@ -1,0 +1,16 @@
+{
+  "engine": "diart",
+  "device": "cuda",
+  "dur_sec": 24.0,
+  "segments": 6,
+  "hyp_speakers": [
+    "speaker0",
+    "speaker1"
+  ],
+  "gold_speakers": [
+    "Alice",
+    "Bob"
+  ],
+  "DER": 0.1899,
+  "rtf": 0.245
+}
