@@ -1,0 +1,57 @@
+# DiariZen diarization service — GPU image (the authoritative post engine).
+#
+# Proven recipe (validated on an io.net Tesla T4, 2026-06-26): torch 2.1.1 cu121, DiariZen from source
+# (not on PyPI), the model is PUBLIC, first pipeline load is online (it pulls a 2nd embedding model).
+# Targets capture's package layout (diarization/ + service.py), NOT the old fpm/ layout.
+#
+# Build (from services/diarization/ as context):
+#   sudo docker build -f deploy/Dockerfile.gpu -t capture/diarize-gpu:local .
+# Run (on a GPU host):
+#   sudo docker run -d --gpus all -p 8086:8086 -e CAPTURE_DIARIZE_TOKEN=<tok> capture/diarize-gpu:local
+# Then a caller reaches it at http://<host>:8086 (or via SSH tunnel). Swap GPU = run the image on the new
+# box + repoint CAPTURE_DIARIZER_URL/CAPTURE_POSTPASS_URL. The box is stateless — nothing to migrate.
+#
+# NOTE: DiariZen weights are CC-BY-NC (non-commercial) → EVAL/DEV ONLY. Swap the engine before charging.
+FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 python3-pip git ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 1) torch 2.1.1 from the cu121 index FIRST (GPU wheels) so requirements never pulls CPU torch.
+RUN pip3 install --no-cache-dir torch==2.1.1 torchaudio==2.1.1 \
+    --index-url https://download.pytorch.org/whl/cu121
+
+# 2) the torch-2.1.1 pin-set + pyannote stack + the server.
+COPY requirements-diarizen.txt .
+RUN pip3 install --no-cache-dir -r requirements-diarizen.txt "uvicorn[standard]>=0.30"
+
+# 3) DiariZen + its vendored pyannote-audio fork (editable, no-deps), the deps --no-deps skips, re-pin numpy.
+RUN git clone --depth 1 https://github.com/BUTSpeechFIT/DiariZen /opt/DiariZen \
+    && pip3 install --no-cache-dir -e /opt/DiariZen/pyannote-audio --no-deps \
+    && pip3 install --no-cache-dir -e /opt/DiariZen --no-deps \
+    && pip3 install --no-cache-dir "semver>=3.0.0" "omegaconf>=2.1,<3.0" "rich>=12.0.0" "tensorboardX>=2.6" \
+    && pip3 install --no-cache-dir "numpy==1.26.4"
+
+# 4) app code — capture's diarization package + service + the CAM++ linker model.
+COPY diarization ./diarization
+COPY service.py .
+COPY models/campplus.onnx ./models/campplus.onnx
+
+# 5) bake the PUBLIC DiariZen checkpoint into the HF cache (no token). The 2nd embedding model the
+#    pipeline pulls at first load needs a GPU, which `docker build` lacks — so we leave HF online at
+#    runtime (the dev box has egress) to fetch it on first request. For an offline/TEE image, pre-warm
+#    the pipeline on a GPU build and flip HF_HUB_OFFLINE=1.
+RUN python3 -c "from huggingface_hub import snapshot_download; snapshot_download('BUT-FIT/diarizen-wavlm-large-s80-md')"
+
+ENV CAPTURE_DIARIZER=diarizen \
+    CAPTURE_DIARIZEN_DEVICE=cuda \
+    HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 \
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false \
+    PYTHONPATH=/app
+
+EXPOSE 8086
+CMD ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "8086"]
