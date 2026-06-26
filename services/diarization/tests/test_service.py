@@ -1,0 +1,92 @@
+"""FastAPI surface: POST /v1/diarize + WS /v1/diarize/stream, both identity-free.
+
+Uses the deterministic MockDiarizer (no torch, no ffmpeg) by monkeypatching the engine factory and the
+audio decoder, so the wire contract is tested in the torch-free env. The point under test is the same
+as test_diarize_only: every payload that leaves this service is {start,end,local_speaker} — never
+identity — and auth is enforced.
+"""
+import json
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+import service
+from diarization.base import Segment
+from diarization.mock import MockDiarizer
+
+SR = 16_000
+TOKEN = "test-token"
+_IDENTITY_FIELDS = {"voiceprint_id", "name", "decision", "confidence"}
+
+
+def _script():
+    return [Segment(0.0, 1.0, "speaker0"), Segment(1.0, 2.0, "speaker1"), Segment(2.0, 3.0, "speaker0")]
+
+
+@pytest.fixture
+def client(monkeypatch):
+    monkeypatch.setattr(service, "_TOKEN", TOKEN)
+    monkeypatch.setattr(service, "_post_diarizer", None)  # reset the lazy singleton
+    monkeypatch.setattr(service, "build_diarizer", lambda: MockDiarizer(_script()))
+    # POST decodes the upload via ffmpeg — bypass it with a fixed 3 s clip so the test is hermetic.
+    monkeypatch.setattr(service, "decode_to_mono", lambda _bytes: np.zeros(3 * SR, dtype=np.float32))
+    return TestClient(service.app)
+
+
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200 and r.json()["status"] == "ok"
+
+
+def test_attestation_stub_off_tee(client):
+    r = client.get("/attestation")
+    assert r.status_code == 200 and r.json()["quote"].startswith("stub_attestation")
+
+
+def test_post_requires_token(client):
+    r = client.post("/v1/diarize", files={"file": ("m.wav", b"RIFFstub", "audio/wav")})
+    assert r.status_code == 401
+
+
+def test_post_diarize_emits_three_field_segments(client):
+    r = client.post("/v1/diarize", headers={"Authorization": f"Bearer {TOKEN}"},
+                    files={"file": ("m.wav", b"RIFFstub", "audio/wav")}, data={"workspace": "ws1"})
+    assert r.status_code == 200
+    # heartbeat NDJSON: parse the last non-blank line
+    last = [ln for ln in r.text.splitlines() if ln.strip()][-1]
+    payload = json.loads(last)
+    assert payload["segments"]
+    for s in payload["segments"]:
+        assert set(s) == {"start", "end", "local_speaker"}
+        assert not (_IDENTITY_FIELDS & set(s))
+    assert [s["local_speaker"] for s in payload["segments"]] == ["speaker0", "speaker1", "speaker0"]
+
+
+def test_ws_rejects_bad_token(client):
+    with pytest.raises(Exception):
+        with client.websocket_connect("/v1/diarize/stream?token=wrong") as ws:
+            ws.receive_json()
+
+
+def test_ws_stream_emits_segments_then_transcript(client):
+    frame = (np.zeros(int(0.5 * SR), dtype=np.float32) * 32767).astype("<i2").tobytes()
+    with client.websocket_connect(f"/v1/diarize/stream?workspace=ws1&token={TOKEN}") as ws:
+        # feed 3 s as 0.5 s int16 frames; MockDiarizer finalizes segments as elapsed crosses each end
+        for _ in range(6):
+            ws.send_bytes(frame)
+        ws.send_bytes(b"")  # meeting-end sentinel
+        msgs = []
+        while True:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "transcript":
+                break
+    segs = [m for m in msgs if m.get("type") != "transcript"]
+    transcript = msgs[-1]
+    assert segs, "expected at least one live segment"
+    for s in segs:
+        assert set(s) == {"start", "end", "local_speaker"}
+        assert not (_IDENTITY_FIELDS & set(s))
+    assert transcript["type"] == "transcript"
+    assert [s["local_speaker"] for s in transcript["segments"]] == ["speaker0", "speaker1", "speaker0"]

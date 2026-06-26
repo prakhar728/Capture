@@ -1,0 +1,155 @@
+<!doctype html>
+<!-- EVAL ONLY — watch live diarization from the mic. Served at GET /live by eval/live_app.py.
+     Mic → AudioWorklet (16 kHz mono int16) → WebSocket /v1/diarize/stream?tag=live → live segments.
+     Stop = meeting-end (fires the post-pass handoff). NOT a production surface. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live diarization (eval)</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; padding: 24px;
+         max-width: 860px; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .sub { opacity: .6; margin: 0 0 18px; font-size: 13px; }
+  fieldset { border: 1px solid #8884; border-radius: 8px; margin: 0 0 16px; padding: 12px 14px; }
+  label { display: inline-block; min-width: 86px; opacity: .75; }
+  input { font: inherit; padding: 4px 6px; border: 1px solid #8886; border-radius: 5px;
+          background: transparent; color: inherit; width: 360px; max-width: 60vw; }
+  button { font: inherit; padding: 7px 16px; border: 0; border-radius: 6px; cursor: pointer;
+           background: #2563eb; color: #fff; }
+  button.stop { background: #b91c1c; }
+  button:disabled { opacity: .4; cursor: default; }
+  #status { margin: 14px 0; font-size: 13px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #888;
+         margin-right: 7px; vertical-align: middle; }
+  .dot.live { background: #16a34a; animation: pulse 1.1s infinite; }
+  .dot.err  { background: #b91c1c; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #8883; }
+  th { opacity: .55; font-weight: 600; }
+  td.spk { font-weight: 700; }
+  .tag { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid #8886; opacity: .85; }
+  tr.final td { opacity: .55; }
+</style>
+</head>
+<body>
+  <h1>Live diarization <span class="tag">eval</span></h1>
+  <p class="sub">Mic → diart (live, read-only) over the WebSocket. <b>Stop</b> ends the meeting and fires the DiariZen post-pass handoff.</p>
+
+  <fieldset>
+    <div><label for="ws">workspace</label><input id="ws" value="ws1"></div>
+    <div style="margin-top:8px"><label for="token">token</label><input id="token" placeholder="dev token"></div>
+  </fieldset>
+
+  <button id="start">▶ Start mic</button>
+  <button id="stop" class="stop" disabled>■ Stop (end meeting)</button>
+
+  <p id="status"><span class="dot" id="dot"></span><span id="msg">idle</span></p>
+
+  <table>
+    <thead><tr><th style="width:96px">time</th><th>local_speaker</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+$("token").value = params.get("token") || "";
+if (params.get("workspace")) $("ws").value = params.get("workspace");
+
+let ctx, node, stream, sock, started = 0;
+
+function setStatus(text, cls) {
+  $("msg").textContent = text;
+  $("dot").className = "dot" + (cls ? " " + cls : "");
+}
+
+function addRow(seg, final) {
+  const tr = document.createElement("tr");
+  if (final) tr.className = "final";
+  // capture emits diarization only — {start, end, local_speaker}. Identity (name) is VFTE's, added downstream.
+  tr.innerHTML = `<td>${seg.start.toFixed(2)}–${seg.end.toFixed(2)}</td>`
+    + `<td class="spk">${seg.local_speaker}</td>`;
+  $("rows").prepend(tr);
+}
+
+// AudioWorklet: buffer 16 kHz float → 0.5 s int16 frames, posted to the main thread.
+const WORKLET = `
+class PCMEmitter extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Int16Array(8000); this.i = 0; }
+  process(inputs) {
+    const ch = inputs[0][0];
+    if (!ch) return true;
+    for (let k = 0; k < ch.length; k++) {
+      let s = Math.max(-1, Math.min(1, ch[k]));
+      this.buf[this.i++] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      if (this.i === this.buf.length) { this.port.postMessage(this.buf.slice().buffer); this.i = 0; }
+    }
+    return true;
+  }
+}
+registerProcessor('pcm-emitter', PCMEmitter);
+`;
+
+async function start() {
+  $("rows").innerHTML = "";
+  $("start").disabled = true;
+  try {
+    const ws = encodeURIComponent($("ws").value.trim());
+    const token = encodeURIComponent($("token").value.trim());
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const url = `${scheme}://${location.host}/v1/diarize/stream?workspace=${ws}&tag=live&token=${token}`;
+
+    setStatus("requesting mic…");
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1 } });
+
+    ctx = new AudioContext({ sampleRate: 16000 });
+    await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: "text/javascript" })));
+    node = new AudioWorkletNode(ctx, "pcm-emitter");
+    const sink = ctx.createGain(); sink.gain.value = 0;           // no speaker feedback
+    ctx.createMediaStreamSource(stream).connect(node);
+    node.connect(sink).connect(ctx.destination);
+
+    sock = new WebSocket(url);
+    sock.binaryType = "arraybuffer";
+    sock.onopen = () => {
+      started = Date.now();
+      node.port.onmessage = (e) => { if (sock.readyState === 1) sock.send(e.data); };
+      setStatus("live — listening", "live");
+      $("stop").disabled = false;
+    };
+    sock.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.type === "transcript") { setStatus(`meeting ended — ${m.segments.length} segments`); return; }
+      addRow(m, sock.readyState !== 1);
+    };
+    sock.onerror = () => setStatus("socket error (auth/token? engine up?)", "err");
+    sock.onclose = (e) => { if (e.code === 1008) setStatus("rejected — bad/missing token (1008)", "err"); teardown(); };
+  } catch (err) {
+    setStatus("error: " + err.message, "err");
+    teardown();
+  }
+}
+
+function stop() {
+  // empty binary frame = meeting-end sentinel → server flushes final transcript + fires the handoff.
+  if (sock && sock.readyState === 1) sock.send(new ArrayBuffer(0));
+  $("stop").disabled = true;
+}
+
+function teardown() {
+  try { node && node.disconnect(); } catch {}
+  try { ctx && ctx.close(); } catch {}
+  try { stream && stream.getTracks().forEach((t) => t.stop()); } catch {}
+  $("start").disabled = false;
+  $("stop").disabled = true;
+}
+
+$("start").onclick = start;
+$("stop").onclick = stop;
+</script>
+</body>
+</html>

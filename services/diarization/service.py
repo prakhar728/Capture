@@ -1,0 +1,255 @@
+"""capture acoustic-diarization service — FastAPI surface over the diart/DiariZen engines.
+
+Two surfaces, both routed through the identity-free seam (`diarization/diarize_only.py`), so neither
+ever computes or returns identity — only `{start, end, local_speaker}`:
+
+  POST /v1/diarize  (alias /diarize)   one mixed recording → diarized segments, as a heartbeat NDJSON
+                                       stream (a blank line every few seconds while the engine runs,
+                                       then one final {segments:[…]} line). This is the AUTHORITATIVE
+                                       post path (DiariZen) and the target of the meeting-end handoff;
+                                       the ported `remote_engine` speaks exactly this shape.
+
+  WS   /v1/diarize/stream              live, incremental diarization. int16 PCM mono 16 kHz frames in;
+                                       each segment is one JSON message as the engine emits it; an empty
+                                       binary frame (or disconnect) = meeting-end → flush tail + final
+                                       transcript, fire the post-pass handoff, close. This is the LIVE
+                                       path (diart). Browsers can't set WS headers, so the bearer token
+                                       may be passed as ?token=.
+
+Engine is chosen by CAPTURE_DIARIZER (diart live | diarizen post | remote). A deployment normally plays
+ONE role — a CPU diart box serving the WS, or a GPU diarizen box serving POST — but both surfaces work
+with whatever engine is configured. Stateless: holds no store, persists nothing; `/attestation` lets a
+client verify the enclave before routing audio here.
+
+Run (live/diart box):   CAPTURE_DIARIZER=diart    CAPTURE_DIARIZE_TOKEN=… uvicorn service:app --port 8086
+Run (post/diarizen box): CAPTURE_DIARIZER=diarizen CAPTURE_DIARIZE_TOKEN=… uvicorn service:app --port 8086
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import os
+import threading
+import time
+
+import numpy as np
+from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
+
+from diarization import config
+from diarization.audio import AudioDecodeError, decode_to_mono
+from diarization.diarize_only import segment_dict
+from diarization.enclave import get_attestation_quote
+from diarization.factory import DiarizerUnavailable, build_diarizer
+
+log = logging.getLogger("capture-diarization")
+logging.basicConfig(level=logging.INFO)
+
+app = FastAPI(title="capture acoustic diarization (diart | diarizen)", version=config.SERVICE_VERSION)
+
+_TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
+# Heartbeat cadence while a batch engine runs — keeps a TEE gateway from dropping the (minutes-long)
+# diarize as idle. Must be < the gateway idle timeout; 8s is comfortably under typical proxy defaults.
+_HEARTBEAT_SEC = float(os.environ.get("CAPTURE_DIARIZE_HEARTBEAT_SEC", "8"))
+
+
+def _check_token(presented: str) -> bool:
+    if not _TOKEN:
+        return False
+    return hmac.compare_digest(presented, _TOKEN)
+
+
+def require_token(authorization: str = Header(default="")) -> None:
+    """Constant-time bearer-token check against $CAPTURE_DIARIZE_TOKEN (POST path)."""
+    if not _TOKEN:
+        raise HTTPException(503, "service token not configured (CAPTURE_DIARIZE_TOKEN unset)")
+    prefix = "Bearer "
+    presented = authorization[len(prefix):] if authorization.startswith(prefix) else ""
+    if not _check_token(presented):
+        raise HTTPException(401, "invalid or missing bearer token")
+
+
+# ── POST path: one reused batch diarizer, serialized (shared buffer must not interleave) ──
+
+_post_diarizer = None
+_post_lock = threading.Lock()
+
+
+def _get_post_diarizer():
+    """Lazy single batch diarizer for the POST path; the torch model loads on first finish()."""
+    global _post_diarizer
+    if _post_diarizer is None:
+        _post_diarizer = build_diarizer()
+    return _post_diarizer
+
+
+def _run_diarize(audio, sr: int, workspace: str):
+    """Blocking diarize, serialized. Runs in a thread off the event loop.
+
+    Collects BOTH feed() and finish() output so the POST path is engine-agnostic: a batch engine
+    (DiariZen) emits everything at finish() with empty feeds, while an incremental engine (diart)
+    emits during feed() — either way the full segment set is returned, sorted.
+    """
+    d = _get_post_diarizer()
+    with _post_lock:
+        d.start(workspace or "post")
+        segs = list(d.feed(audio, sr))
+        segs.extend(d.finish())
+        segs.sort(key=lambda s: (s.start, s.local_speaker))
+        return segs
+
+
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "engine": config.DIARIZATION_ENGINE, "version": config.SERVICE_VERSION}
+
+
+@app.get("/attestation")
+def attestation(nonce: str = "") -> dict:
+    """TDX attestation quote (stateless box — quote only). Stub outside a TEE."""
+    return {"quote": get_attestation_quote(nonce), "engine": config.DIARIZATION_ENGINE}
+
+
+@app.post("/v1/diarize", dependencies=[Depends(require_token)])
+@app.post("/diarize", dependencies=[Depends(require_token)])
+async def diarize(file: UploadFile, workspace: str = Form("")):
+    """Diarize one mixed recording → `{start,end,local_speaker}` segments, heartbeat NDJSON.
+
+    A `\\n` heartbeat every few seconds while the engine runs in a worker thread (keeps a TEE gateway
+    connection alive), then a single final JSON line:
+        {segments:[{start,end,local_speaker}], sample_rate, duration_sec, elapsed_sec}
+    or {error, detail} on failure. The client ignores blank lines and parses the last non-blank line.
+    """
+    try:
+        audio = decode_to_mono(await file.read())
+    except AudioDecodeError as exc:
+        raise HTTPException(400, f"audio decode failed: {exc}")
+    except DiarizerUnavailable as exc:
+        raise HTTPException(503, str(exc))
+    sr = config.TARGET_SAMPLE_RATE
+    dur = len(audio) / sr if sr else 0.0
+
+    async def stream():
+        t0 = time.monotonic()
+        fut = asyncio.get_running_loop().run_in_executor(None, _run_diarize, audio, sr, workspace)
+        while not fut.done():
+            yield b"\n"  # heartbeat — blank line, keeps the connection non-idle
+            await asyncio.sleep(_HEARTBEAT_SEC)
+        try:
+            segs = fut.result()
+        except DiarizerUnavailable as exc:
+            yield (json.dumps({"error": "engine_unavailable", "detail": str(exc)}) + "\n").encode()
+            return
+        except Exception as exc:  # noqa: BLE001 — surface as a JSON error line, not a dropped stream
+            log.exception("diarize failed")
+            yield (json.dumps({"error": "diarize_failed", "detail": str(exc)[:300]}) + "\n").encode()
+            return
+        elapsed = time.monotonic() - t0
+        log.info("diarized ws=%s dur=%.1fs -> %d segs in %.1fs (rtf=%.2f)",
+                 workspace or "-", dur, len(segs), elapsed, elapsed / dur if dur else 0.0)
+        yield (json.dumps({
+            "segments": [segment_dict(s) for s in segs],
+            "sample_rate": sr,
+            "duration_sec": round(dur, 3),
+            "elapsed_sec": round(elapsed, 3),
+        }) + "\n").encode()
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+# ── meeting-end handoff: live box → authoritative post box ──
+
+def _wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+    import io
+    import wave
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+async def _post_recording(url: str, audio: np.ndarray, sample_rate: int, workspace: str) -> None:
+    """Fire the authoritative post-pass: POST the recording to {url}/v1/diarize."""
+    import httpx
+    headers = {"Authorization": f"Bearer {config.POSTPASS_TOKEN}"} if config.POSTPASS_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0)) as client:
+            resp = await client.post(
+                f"{url.rstrip('/')}/v1/diarize", headers=headers,
+                files={"file": ("meeting.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
+                data={"workspace": workspace})
+        log.info("post-pass handoff → %s [%s]", url, resp.status_code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("post-pass handoff to %s failed: %s", url, exc)
+
+
+def trigger_postpass(audio: np.ndarray, workspace: str, sample_rate: int) -> None:
+    """Meeting-end → fire-and-forget the authoritative post-pass (no-op if CAPTURE_POSTPASS_URL unset).
+
+    Schedules the slow POST as a background task so the socket can close immediately (the post-pass is
+    minutes long and lives on the GPU box). The handoff target is this same service's POST contract.
+    """
+    url = config.POSTPASS_URL
+    if not url or audio.size == 0:
+        return
+    asyncio.create_task(_post_recording(url, audio, sample_rate, workspace))
+
+
+# ── WS path: live incremental diarization (diart), identity-free ──
+
+@app.websocket("/v1/diarize/stream")
+async def diarize_stream(ws: WebSocket, workspace: str = "default", tag: str = "live", token: str | None = None):
+    """Live real-time diarize over a WebSocket — emits `{start,end,local_speaker}` only.
+
+    Connect = meeting-start; an empty binary frame (or disconnect) = meeting-end → post-pass handoff.
+    Frames are int16 PCM mono 16 kHz; each segment is one JSON message as the engine emits it; on a
+    graceful end the tail + a final `{"type":"transcript",...}` are sent, the recording is handed to
+    the authoritative post-pass, then the socket closes. Auth via `Authorization` header OR ?token=.
+    """
+    presented = token or ""
+    hdr = ws.headers.get("authorization", "")
+    if hdr.startswith("Bearer "):
+        presented = hdr[len("Bearer "):]
+    if not _check_token(presented):
+        await ws.close(code=1008)  # policy violation (auth)
+        return
+    try:
+        diarizer = build_diarizer()
+    except DiarizerUnavailable:
+        await ws.close(code=1011)  # engine venv not installed
+        return
+
+    await ws.accept()
+    sr = config.TARGET_SAMPLE_RATE
+    diarizer.start(workspace)
+    recording: list[np.ndarray] = []
+    collected = []
+    try:
+        while True:
+            frame = await ws.receive_bytes()
+            if not frame:                          # empty frame = meeting-end sentinel
+                break
+            chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
+            recording.append(chunk)
+            for seg in await run_in_threadpool(diarizer.feed, chunk, sr):
+                collected.append(seg)
+                await ws.send_json(segment_dict(seg))
+        for seg in await run_in_threadpool(diarizer.finish):
+            collected.append(seg)
+            await ws.send_json(segment_dict(seg))
+        collected.sort(key=lambda s: (s.start, s.local_speaker))
+        await ws.send_json({"type": "transcript", "segments": [segment_dict(s) for s in collected]})
+        trigger_postpass(np.concatenate(recording) if recording else np.zeros(0, np.float32),
+                         workspace, sr)
+        await ws.close()
+    except WebSocketDisconnect:
+        await run_in_threadpool(diarizer.finish)   # abrupt disconnect: finalize internally
+        trigger_postpass(np.concatenate(recording) if recording else np.zeros(0, np.float32),
+                         workspace, sr)

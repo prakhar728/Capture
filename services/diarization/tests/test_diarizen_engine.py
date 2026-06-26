@@ -73,11 +73,16 @@ def test_buffered_batch_capability_flag():
 
 def test_lazy_seam_no_heavy_import_until_finish():
     # Constructing + feeding must not import torch/diarizen (D1: load only in finish()).
+    # Asserted as "feed() imports no NEW torch/diarizen" rather than "torch globally absent", so the
+    # check holds even when another engine's test (diart) has already pulled torch into the process
+    # (the donor kept these in separate venvs; capture's single-venv CI runs them together).
+    torch_before = "torch" in sys.modules
+    dz_before = "diarizen" in sys.modules
     d = DiariZenDiarizer()
     d.start("ws1")
     d.feed(_chunk(1.0), SR)
-    assert "diarizen" not in sys.modules
-    assert "torch" not in sys.modules
+    assert ("diarizen" in sys.modules) == dz_before
+    assert ("torch" in sys.modules) == torch_before
 
 
 def test_segments_carry_no_identity_type():
@@ -263,6 +268,8 @@ def _windowed_diarizer(monkeypatch, chunk_sec):
 def test_finish_windows_clip_and_calls_pipeline_per_window(monkeypatch):
     # 3 windows of 2 s; speakers A, B, A. Each window decodes independently (bounded memory) and
     # the per-window 'speaker0' labels are stitched into stable global ids by the linker.
+    torch_before = "torch" in sys.modules
+    dz_before = "diarizen" in sys.modules
     d = _windowed_diarizer(monkeypatch, chunk_sec=2.0)
     d.start("ws1")
     for code in (1, 2, 1):                    # window 0=A, 1=B, 2=A
@@ -275,7 +282,9 @@ def test_finish_windows_clip_and_calls_pipeline_per_window(monkeypatch):
     labels = [s.local_speaker for s in segs]
     assert labels[0] == labels[2]             # A in window 0 and 2 → same global id
     assert labels[1] != labels[0]             # B distinct
-    assert "torch" not in sys.modules and "diarizen" not in sys.modules
+    # the windowed path uses a fake pipeline → it must import no NEW torch/diarizen (held even if a
+    # sibling engine test already loaded torch into the process)
+    assert ("torch" in sys.modules) == torch_before and ("diarizen" in sys.modules) == dz_before
 
 
 def test_finish_short_clip_is_single_pass(monkeypatch):
