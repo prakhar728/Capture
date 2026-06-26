@@ -63,12 +63,31 @@ def test_run_diarize_returns_final_transcript():
     assert labels == ["speaker0", "speaker1", "speaker0"]
 
 
+class _UnsortedFinishDiarizer:
+    """Emits all segments at finish() in start-DESCENDING order, so the seam's OWN sort is what must
+    reorder them (MockDiarizer pre-sorts its script by .end, which hid this — see the mutation audit)."""
+
+    def __init__(self, segs):
+        self._segs = segs
+
+    def start(self, workspace):
+        pass
+
+    def feed(self, chunk, sample_rate=SR):
+        return []
+
+    def finish(self):
+        return sorted(self._segs, key=lambda s: s.start, reverse=True)  # deliberately backwards
+
+
 def test_transcript_segments_are_sorted():
-    # out-of-order script must come back sorted by (start, local_speaker)
-    d = MockDiarizer([Segment(2.0, 3.0, "speaker0"), Segment(0.0, 1.0, "speaker1")])
+    # genuinely-unsorted emission → the final transcript must be sorted by (start, local_speaker).
+    d = _UnsortedFinishDiarizer([
+        Segment(2.0, 3.0, "speaker0"), Segment(0.0, 1.0, "speaker1"), Segment(1.0, 2.0, "speaker0"),
+    ])
     out = run_diarize(_chunk(3.0), "ws1", diarizer=d, sample_rate=SR)
     starts = [s["start"] for s in out["segments"]]
-    assert starts == sorted(starts)
+    assert starts == [0.0, 1.0, 2.0], "the seam must sort, not rely on engine emission order"
 
 
 def test_package_imports_no_store_or_identity():

@@ -63,6 +63,37 @@ def test_post_diarize_emits_three_field_segments(client):
     assert [s["local_speaker"] for s in payload["segments"]] == ["speaker0", "speaker1", "speaker0"]
 
 
+def test_wav_bytes_roundtrips_a_wav_header(client):
+    audio = (np.sin(np.linspace(0, 10, SR)) * 0.5).astype(np.float32)
+    blob = service._wav_bytes(audio, SR)
+    assert blob[:4] == b"RIFF" and blob[8:12] == b"WAVE"   # valid WAV container for the post box
+
+
+def test_trigger_postpass_schedules_when_url_set(monkeypatch):
+    # the meeting-end live→post handoff must fire when CAPTURE_POSTPASS_URL is set (kills "no-op" mutation)
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "http://post-box")
+    scheduled = []
+    monkeypatch.setattr(service.asyncio, "create_task", lambda coro: (scheduled.append(coro), coro.close()))
+    service.trigger_postpass(np.ones(1000, dtype=np.float32), "ws1", SR)
+    assert len(scheduled) == 1
+
+
+def test_trigger_postpass_noop_when_url_unset(monkeypatch):
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "")
+    called = []
+    monkeypatch.setattr(service.asyncio, "create_task", lambda coro: (called.append(1), coro.close()))
+    service.trigger_postpass(np.ones(1000, dtype=np.float32), "ws1", SR)
+    assert not called
+
+
+def test_trigger_postpass_noop_on_empty_recording(monkeypatch):
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "http://post-box")
+    called = []
+    monkeypatch.setattr(service.asyncio, "create_task", lambda coro: (called.append(1), coro.close()))
+    service.trigger_postpass(np.zeros(0, dtype=np.float32), "ws1", SR)
+    assert not called
+
+
 def test_ws_rejects_bad_token(client):
     with pytest.raises(Exception):
         with client.websocket_connect("/v1/diarize/stream?token=wrong") as ws:
