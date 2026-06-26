@@ -1,0 +1,75 @@
+"""Configuration for capture's acoustic-diarization service.
+
+Ported from FPM-diarizen-prod `config.py` (feat/diarization-buildout @ 03546ff), reduced to ONLY
+the diarization knobs. Two deliberate differences from the donor:
+
+  1. Env keys are `CAPTURE_*`, not `FPM_*` (this is capture's namespace; see the recato→capture env
+     rename). The *attribute* names (DIARIZATION_ENGINE, DIARIZE_CHUNK_SEC, …) are kept identical to
+     the donor so the ported engine code and tests are byte-for-byte the same logic — only the
+     os.environ lookup strings changed.
+  2. NOTHING about identity / the voiceprint store / consent is here. capture diarizes; it never
+     identifies. The CAM++ model below is the ephemeral cross-window *linker* embedder (R4), not an
+     identity matcher — same model, different job, no store.
+
+The defaults are the donor's validated production operating point (batch=1, unchunked, auto-chunk at
+15 min beyond a 30-min cap). Changing a default would diverge from the validated engine — don't.
+"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+# Optional local `.env` next to this package (real env vars still win). No-op if absent.
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+except ModuleNotFoundError:
+    pass
+
+SERVICE_NAME = "capture-diarization"
+SERVICE_VERSION = "0.1.0"
+
+# --- audio ---
+TARGET_SAMPLE_RATE = 16_000  # all internal processing is 16 kHz mono
+
+# --- linker embedder (ephemeral cross-window CAM++; NOT identity, NOT a store) ---
+MODELS_DIR = Path(os.environ.get("CAPTURE_MODELS_DIR", str(Path(__file__).resolve().parent.parent / "models")))
+ID_EMBEDDING_MODEL = os.environ.get("CAPTURE_LINK_EMBED", "campplus")
+ID_EMBEDDER_PATH = MODELS_DIR / f"{ID_EMBEDDING_MODEL}.onnx"
+ID_EMBEDDING_DIM = int(os.environ.get("CAPTURE_LINK_EMBED_DIM", "512"))
+# Window-canonicalization for the embedder (see the donor's docs/embedder-bench.md): embed
+# fixed-length windows and average so arbitrary-length spans map into one space. 0 = off.
+EMBED_WINDOW_SEC = float(os.environ.get("CAPTURE_EMBED_WINDOW_SEC", "2.0"))
+EMBED_HOP_SEC = float(os.environ.get("CAPTURE_EMBED_HOP_SEC", "1.0"))
+
+# --- linker matching thresholds (cosine tiers; reused centroid math, no store) ---
+MATCH_ACCEPT = float(os.environ.get("CAPTURE_MATCH_ACCEPT", "0.45"))       # >= → MATCH
+MATCH_REJECT = float(os.environ.get("CAPTURE_MATCH_REJECT", "0.35"))       # <  → UNKNOWN
+AMBIGUOUS_MARGIN = float(os.environ.get("CAPTURE_AMBIGUOUS_MARGIN", "0.10"))
+SCORE_ALPHA = float(os.environ.get("CAPTURE_SCORE_ALPHA", "15.5"))
+SCORE_BETA = float(os.environ.get("CAPTURE_SCORE_BETA", "-7.67"))
+
+# --- engine selection ---
+# diart  → live/in-person acoustic diarization on CPU (streaming)
+# diarizen → post-meeting batch re-clustering on GPU (authoritative)
+# remote → torch-free caller forwards audio to a standalone diarizen box, identity-free
+# Each engine pins an incompatible torch, so each lives in its OWN venv; the import stays lazy.
+DIARIZATION_ENGINE = os.environ.get("CAPTURE_DIARIZER", "diart")  # diart | diarizen | remote
+
+# --- remote engine (the live→post handoff target, or a torch-free caller) ---
+DIARIZER_REMOTE_URL = os.environ.get("CAPTURE_DIARIZER_URL", "")
+DIARIZER_REMOTE_TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
+DIARIZER_REMOTE_TIMEOUT = float(os.environ.get("CAPTURE_DIARIZER_TIMEOUT", "600"))
+
+# --- DiariZen windowing / long-meeting safety (the validated operating point) ---
+DIARIZEN_MAX_CLIP_SEC = float(os.environ.get("CAPTURE_DIARIZEN_MAX_CLIP_SEC", "1800"))   # 30-min chunk-ON threshold
+DIARIZE_CHUNK_SEC = float(os.environ.get("CAPTURE_DIARIZE_CHUNK_SEC", "0"))              # 0 = unchunked (most accurate)
+DIARIZE_AUTOCHUNK_SEC = float(os.environ.get("CAPTURE_DIARIZE_AUTOCHUNK_SEC", "900"))    # auto-window over-cap clips at 15 min
+DIARIZE_LINK_THRESH = float(os.environ.get("CAPTURE_DIARIZE_LINK_THRESH", str(MATCH_ACCEPT)))  # cross-window stitch floor
+DIARIZEN_DEVICE = os.environ.get("CAPTURE_DIARIZEN_DEVICE", "auto")                      # auto | cpu | cuda
+DIARIZEN_BATCH = int(os.environ.get("CAPTURE_DIARIZEN_BATCH", "1"))                      # per-stream VRAM lever (1 ≈ 0.67 GB)
+
+# --- meeting-end handoff (live deployment → authoritative post deployment) ---
+POSTPASS_URL = os.environ.get("CAPTURE_POSTPASS_URL", "")        # where the live box POSTs the recording
+POSTPASS_TOKEN = os.environ.get("CAPTURE_POSTPASS_TOKEN", "")

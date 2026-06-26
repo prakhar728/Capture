@@ -1,0 +1,11 @@
+# engine venvs (created from requirements-diart.txt / requirements-diarizen.txt)
+.venv*/
+# linker embedder weights — fetched at build time, never committed (mirrors the donor)
+models/*.onnx
+models/*.onnx.data
+# python
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.env
