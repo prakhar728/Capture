@@ -49,6 +49,17 @@ def _der(ref, hyp):
     return float(DiarizationErrorRate()(_ann(ref), _ann(hyp)))
 
 
+def _peak_rss_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
 def main():
     import torch
     audio, gold = _build(1)                       # ~24 s alternating
@@ -63,11 +74,12 @@ def main():
     elapsed = time.monotonic() - t0
     dur = len(audio) / SR
     hyp = [(s.start, s.end, s.local_speaker) for s in segs]
-    rec = {"engine": "diart", "device": "cuda" if torch.cuda.is_available() else "cpu",
+    rec = {"engine": "diart", "device": "cpu",   # diart_engine forces device=cpu
            "dur_sec": round(dur, 1), "segments": len(segs),
            "hyp_speakers": sorted({s.local_speaker for s in segs}),
            "gold_speakers": sorted({g[2] for g in gold}),
-           "DER": round(_der(gold, hyp), 4), "rtf": round(elapsed / dur, 3)}
+           "DER": round(_der(gold, hyp), 4), "peak_rss_mb": _peak_rss_mb(),
+           "elapsed_sec": round(elapsed, 1), "rtf": round(elapsed / dur, 3)}
     print("RESULT", json.dumps(rec))
     with open("EVAL-DIART.json", "w") as f:
         json.dump(rec, f, indent=2)

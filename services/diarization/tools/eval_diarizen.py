@@ -39,6 +39,18 @@ def _vram():
     return int(o[0]) if o else -1
 
 
+def _peak_rss_mb():
+    """Process peak resident set size (system RAM high-water mark) — VmHWM from /proc/self/status."""
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmHWM:"):
+                    return int(line.split()[1]) // 1024   # KB → MB
+    except OSError:
+        pass
+    return -1
+
+
 def _build(repeats: int):
     """Concatenate the turn sequence `repeats` times → (audio, gold spans [(start,end,name)])."""
     audio_parts, gold, t = [], [], 0.0
@@ -70,9 +82,9 @@ def _run(label, audio, gold, chunk_sec):
     d = DiariZenDiarizer(offline=False)
     d.start("eval")
     step = int(0.5 * SR)
+    t0 = time.monotonic()                         # time the WHOLE processing (feed buffering + finish)
     for i in range(0, len(audio), step):
         d.feed(audio[i:i + step], SR)
-    t0 = time.monotonic()
     segs = d.finish()
     elapsed = time.monotonic() - t0
     dur = len(audio) / SR
@@ -82,31 +94,30 @@ def _run(label, audio, gold, chunk_sec):
     auto_chunked = any(str(s.local_speaker).startswith("g") for s in segs)
     rec = {"condition": label, "dur_sec": round(dur, 1), "segments": len(segs),
            "hyp_speakers": labels, "gold_speakers": sorted({g[2] for g in gold}),
-           "DER": round(der, 4), "vram_mb": _vram(), "rtf": round(elapsed / dur, 3),
+           "DER": round(der, 4), "vram_mb": _vram(), "peak_rss_mb": _peak_rss_mb(),
+           "elapsed_sec": round(elapsed, 1), "rtf": round(elapsed / dur, 3),
            "auto_chunked": auto_chunked}
     print("RESULT", json.dumps(rec))
     return rec
 
 
 def main():
+    import sys
     import torch
+    which = sys.argv[1] if len(sys.argv) > 1 else "both"   # single | autochunk | both
     print("RESULT", json.dumps({"gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu",
                                 "cuda": torch.cuda.is_available()}))
-    results = []
-    short_audio, short_gold = _build(1)                 # ~36 s
-    results.append(_run("single-pass", short_audio, short_gold, 0))
-
-    # tile past the 30-min cap so finish() auto-windows (default DIARIZE_AUTOCHUNK_SEC=900)
-    cap_min = config.DIARIZEN_MAX_CLIP_SEC / 60.0
-    per_rep = sum(len(_WAV[n]) for n, _ in _TURNS) / SR
-    reps = int((cap_min * 60 + 120) / per_rep) + 1       # > cap by ~2 min
-    long_audio, long_gold = _build(reps)
-    print(f"RESULT building long clip: {len(long_audio)/SR/60:.1f} min ({reps} reps) — auto-chunk cap is {cap_min:.0f} min")
-    results.append(_run("auto-chunk-30min+", long_audio, long_gold, 0))
-
-    with open("EVAL-RESULTS.json", "w") as f:
-        json.dump(results, f, indent=2)
-    print("RESULT wrote EVAL-RESULTS.json")
+    # Run ONE condition per process so peak_rss (VmHWM is a monotonic high-water mark) is per-condition.
+    if which in ("single", "both"):
+        a, g = _build(1)                                   # ~24 s
+        _run("single-pass", a, g, 0)
+    if which in ("autochunk", "both"):
+        cap_min = config.DIARIZEN_MAX_CLIP_SEC / 60.0
+        per_rep = sum(len(_WAV[n]) for n, _ in _TURNS) / SR
+        reps = int((cap_min * 60 + 120) / per_rep) + 1     # > cap by ~2 min
+        a, g = _build(reps)
+        print(f"RESULT building long clip: {len(a)/SR/60:.1f} min ({reps} reps) — auto-chunk cap is {cap_min:.0f} min")
+        _run("auto-chunk-30min+", a, g, 0)
 
 
 if __name__ == "__main__":

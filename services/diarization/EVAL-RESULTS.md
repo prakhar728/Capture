@@ -32,6 +32,25 @@ in the affordable range the migration assumed (~0.7–2 GB). RTF **0.27** (≈3.
 This validates the **production long-meeting engine** end-to-end on real hardware: bounded memory,
 preserved accuracy, correct cross-window speaker identity.
 
+## Resource footprint (io.net Tesla T4, 2026-06-26) — RAM + VRAM + wall-clock
+
+These are the **meaningful** numbers (independent of the toy audio — they scale with clip *length* + the
+model, not content). Peak RAM = process VmHWM; VRAM = nvidia-smi; wall-clock = full feed→finish.
+
+| Engine / condition | Audio | Peak RAM | VRAM | Wall-clock | RTF | Device |
+|---|---|---|---|---|---|---|
+| diart (live) | 24 s | **902 MB** | — | **6.1 s** | 0.25 | CPU only |
+| DiariZen single-pass | 24 s | **1.4 GB** | 885 MB | **5.6 s** | 0.24 | GPU + CPU |
+| DiariZen auto-chunk | **32.4 min** | **3.0 GB** | **885 MB** | **354.9 s (≈5.9 min)** | 0.18 | GPU + CPU |
+
+- **A 30-min meeting post-processes in ≈6 min** on a T4 — real throughput.
+- **VRAM is bounded** — 885 MB on the 32-min clip, *identical* to the 24-s clip. Windowing keeps GPU
+  memory flat regardless of meeting length (the load-bearing design claim, measured).
+- **RAM is NOT flat** — grew 1.4 → 3.0 GB (24 s → 32 min): the CPU-side VBx clustering + ephemeral linker
+  + full-audio buffer accumulate. Bounded + modest, but not constant. Host sizing: **~2 GB VRAM + 4–8 GB
+  RAM** per DiariZen worker; diart-live ≈ **1 GB RAM, CPU-only**.
+- DER omitted from this table on purpose — the audio is a toy tiled clip; only resource cost is real here.
+
 ## diart vs DiariZen — head-to-head (same clip + gold, io.net box, 2026-06-26)
 
 | Engine | Role | **DER** | Speakers | RTF | Notes |
