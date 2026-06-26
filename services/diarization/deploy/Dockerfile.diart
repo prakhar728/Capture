@@ -1,0 +1,41 @@
+# diart diarization service — CPU image (the live/real-time engine).
+#
+# Mirrors Dockerfile.gpu but for diart: torch 2.2.2 (separate, incompatible pin-set), CPU-only (the diart
+# adapter pins device=cpu), and the GATED pyannote/segmentation-3.0 model (needs an HF token at build with
+# the model terms accepted; the ungated wespeaker embedding is also fetched). diart IS on PyPI — no
+# from-source install (unlike DiariZen).
+#
+# Build (needs HF_TOKEN with pyannote/segmentation-3.0 terms accepted):
+#   sudo docker build -f deploy/Dockerfile.diart --secret id=hf_token,env=HF_TOKEN -t capture/diarize-diart:local .
+# Run (CPU — this is the live engine; in prod it lives on the Phala CVM):
+#   docker run -d -p 8087:8086 -e CAPTURE_DIARIZE_TOKEN=<tok> capture/diarize-diart:local
+FROM python:3.11-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends git ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+
+# diart's torch 2.2.2 pin-set (CPU wheels — diart runs on CPU) + the server.
+RUN pip install --no-cache-dir torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+COPY requirements-diart.txt .
+RUN pip install --no-cache-dir -r requirements-diart.txt "uvicorn[standard]>=0.30" "python-multipart>=0.0.9"
+
+# app code (capture package layout) + the CAM++ linker model (unused by diart but harmless).
+COPY diarization ./diarization
+COPY service.py .
+COPY models/campplus.onnx ./models/campplus.onnx
+
+# bake the diart models: gated pyannote/segmentation-3.0 (HF secret + terms accepted) + ungated wespeaker.
+RUN --mount=type=secret,id=hf_token \
+    HF_TOKEN="$(cat /run/secrets/hf_token)" python -c "\
+from huggingface_hub import hf_hub_download; \
+hf_hub_download('pyannote/segmentation-3.0','pytorch_model.bin'); \
+hf_hub_download('pyannote/wespeaker-voxceleb-resnet34-LM','pytorch_model.bin')"
+
+ENV CAPTURE_DIARIZER=diart \
+    HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 \
+    OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false \
+    PYTHONPATH=/app
+EXPOSE 8086
+CMD ["uvicorn", "service:app", "--host", "0.0.0.0", "--port", "8086"]
