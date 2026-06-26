@@ -1,0 +1,36 @@
+[
+  {
+    "condition": "single-pass",
+    "dur_sec": 24.0,
+    "segments": 7,
+    "hyp_speakers": [
+      "1",
+      "2"
+    ],
+    "gold_speakers": [
+      "Alice",
+      "Bob"
+    ],
+    "DER": 0.0884,
+    "vram_mb": 885,
+    "rtf": 0.267,
+    "auto_chunked": false
+  },
+  {
+    "condition": "auto-chunk-30min+",
+    "dur_sec": 1944.0,
+    "segments": 567,
+    "hyp_speakers": [
+      "g0",
+      "g1"
+    ],
+    "gold_speakers": [
+      "Alice",
+      "Bob"
+    ],
+    "DER": 0.091,
+    "vram_mb": 1253,
+    "rtf": 0.221,
+    "auto_chunked": true
+  }
+]
