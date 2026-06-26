@@ -51,6 +51,22 @@ model, not content). Peak RAM = process VmHWM; VRAM = nvidia-smi; wall-clock = f
   RAM** per DiariZen worker; diart-live ≈ **1 GB RAM, CPU-only**.
 - DER omitted from this table on purpose — the audio is a toy tiled clip; only resource cost is real here.
 
+## Batch-size sweep — 14-min meeting, single-pass (Tesla T4, 2026-06-26)
+
+`CAPTURE_DIARIZEN_BATCH` sets DiariZen's segmentation/embedding batch size (VRAM↔speed lever).
+
+| Batch | VRAM | Peak RAM | Wall-clock | RTF |
+|---|---|---|---|---|
+| **1** (default) | **885 MB** | 2.6 GB | 112.0 s | 0.133 |
+| 8 | 3.7 GB | 1.9 GB | 107.3 s | 0.128 |
+| 32 | 13.3 GB | 1.9 GB | 104.2 s | 0.124 |
+| 64 | OOM (13.3 GB then `MemoryError`) | — | — | — |
+
+**batch=1 is the operating point — do NOT raise it.** 1→32 costs **15× VRAM (885 MB → 13.3 GB) for a 7%
+speedup** (112 → 104 s); 64 OOMs a 15 GB T4. The win of batch=1 is **density**: ~15 concurrent DiariZen
+workers per 15 GB GPU at 885 MB each, vs **one** at batch=32. A 14-min meeting post-processes in **112 s
+(~1.9 min)**. (DER omitted — toy audio.)
+
 ## diart vs DiariZen — head-to-head (same clip + gold, io.net box, 2026-06-26)
 
 | Engine | Role | **DER** | Speakers | RTF | Notes |
