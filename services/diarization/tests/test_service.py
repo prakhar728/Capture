@@ -100,6 +100,43 @@ def test_ws_rejects_bad_token(client):
             ws.receive_json()
 
 
+def test_inperson_ws_publishes_speaker_attributed_then_done(client, monkeypatch):
+    from diarization.publisher import InMemoryPublisher
+
+    class _FakeASR:
+        def transcribe(self, audio, sample_rate):
+            return "hello"
+
+    pub = InMemoryPublisher()
+    monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: _FakeASR())
+    monkeypatch.setattr(service, "RedisPublisher", lambda: pub)
+    monkeypatch.setattr(service.config, "CONCLAVE_AUDIO_CHUNK_URL", "")   # skip upload in the unit test
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "")               # skip handoff
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    with client.websocket_connect(f"/v1/inperson/stream?uid=m1&workspace=ws1&token={TOKEN}") as ws:
+        for _ in range(6):
+            ws.send_bytes(frame)
+        ws.send_bytes(b"")
+        msgs = []
+        while True:
+            m = ws.receive_json()
+            msgs.append(m)
+            if m.get("type") == "done":
+                break
+    segs = [m for m in msgs if m.get("type") != "done"]
+    assert segs, "expected published in-person segments"
+    for s in segs:
+        assert s["speaker"] in ("speaker0", "speaker1")     # local_speaker, not a name
+        assert not (_IDENTITY_FIELDS & set(s))
+    assert pub.published, "segments must hit the Redis publisher"
+
+
+def test_inperson_ws_rejects_bad_token(client):
+    with pytest.raises(Exception):
+        with client.websocket_connect("/v1/inperson/stream?uid=m1&token=wrong") as ws:
+            ws.receive_json()
+
+
 def test_ws_stream_emits_segments_then_transcript(client):
     frame = (np.zeros(int(0.5 * SR), dtype=np.float32) * 32767).astype("<i2").tobytes()
     with client.websocket_connect(f"/v1/diarize/stream?workspace=ws1&token={TOKEN}") as ws:

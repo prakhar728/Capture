@@ -1,0 +1,80 @@
+"""ASR client — transcribe a (diarized, single-speaker) audio span via NEAR Whisper.
+
+This is P3 of the migration: the transcription orchestration Conclave's `record_routes._transcribe`
+did for in-person meetings moves INTO capture. capture already offloads ASR to NEAR Whisper for online
+meetings (the recato-bot's transcription-client); this mirrors it for the in-person single-mic path.
+
+The in-person orchestrator hands each finalized diarization span's audio here; we POST it to the
+OpenAI-compatible transcription endpoint (the same one Conclave used) and return the text. Because the
+span is already one speaker's clean audio, one span → one `{start, end, text}` segment, attributed to
+that span's `local_speaker` upstream.
+
+Transport is injectable (`Transcriber`) so the orchestrator is unit-testable without a live ASR.
+"""
+from __future__ import annotations
+
+import io
+import wave
+from typing import Protocol
+
+import numpy as np
+
+from diarization import config
+
+
+class Transcriber(Protocol):
+    """Anything that turns a mono 16 kHz float clip into text. Faked in tests."""
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int) -> str: ...
+
+
+def _wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+    pcm16 = (np.clip(audio, -1.0, 1.0) * 32767).astype("<i2")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(pcm16.tobytes())
+    return buf.getvalue()
+
+
+class NearWhisperTranscriber:
+    """POSTs a span to an OpenAI-compatible /v1/audio/transcriptions endpoint (NEAR Whisper).
+
+    Mirrors Conclave's `_transcribe`: multipart file + model + response_format=verbose_json, optional
+    bearer token. Joins the returned segments into one string for the span (one speaker, so the text is
+    contiguous). Network/transport only — no diarization, no identity.
+    """
+
+    def __init__(self, url: str | None = None, token: str | None = None, model: str | None = None,
+                 timeout: float = 120.0):
+        self._url = (url or config.TRANSCRIPTION_SERVICE_URL).rstrip("/")
+        self._token = token if token is not None else config.TRANSCRIPTION_SERVICE_TOKEN
+        self._model = model or config.TRANSCRIPTION_MODEL
+        self._timeout = timeout
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int) -> str:
+        import httpx
+
+        if not self._url:
+            raise RuntimeError("CAPTURE_TRANSCRIPTION_SERVICE_URL unset — ASR not configured")
+        headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
+        with httpx.Client(timeout=self._timeout) as client:
+            resp = client.post(
+                f"{self._url}/v1/audio/transcriptions",
+                headers=headers,
+                files={"file": ("span.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
+                data={"model": self._model, "response_format": "verbose_json"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        return _text_from_payload(payload)
+
+
+def _text_from_payload(payload: dict) -> str:
+    """Pull text out of an OpenAI verbose_json response (segments[].text or top-level text)."""
+    segs = payload.get("segments")
+    if isinstance(segs, list) and segs:
+        return " ".join(str(s.get("text", "")).strip() for s in segs).strip()
+    return str(payload.get("text", "")).strip()

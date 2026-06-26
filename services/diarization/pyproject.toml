@@ -17,6 +17,7 @@ dependencies = [
     "httpx>=0.27",
     "onnxruntime>=1.17",       # CAM++ linker embedder (torch-free)
     "python-dotenv>=1.0",
+    "redis>=5.0",              # in-person segment publish onto the stream Conclave consumes (P2)
     "dstack-sdk>=0.5.2",       # TDX attestation quotes; lazy-imported, stub fallback off-TEE
 ]
 

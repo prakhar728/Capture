@@ -73,3 +73,16 @@ DIARIZEN_BATCH = int(os.environ.get("CAPTURE_DIARIZEN_BATCH", "1"))             
 # --- meeting-end handoff (live deployment → authoritative post deployment) ---
 POSTPASS_URL = os.environ.get("CAPTURE_POSTPASS_URL", "")        # where the live box POSTs the recording
 POSTPASS_TOKEN = os.environ.get("CAPTURE_POSTPASS_TOKEN", "")
+
+# --- in-person ASR (P3): NEAR Whisper, the same endpoint Conclave's _transcribe used ---
+TRANSCRIPTION_SERVICE_URL = os.environ.get("CAPTURE_TRANSCRIPTION_SERVICE_URL", "")
+TRANSCRIPTION_SERVICE_TOKEN = os.environ.get("CAPTURE_TRANSCRIPTION_SERVICE_TOKEN", "")
+TRANSCRIPTION_MODEL = os.environ.get("CAPTURE_TRANSCRIPTION_MODEL", "whisper-1")
+
+# --- in-person publish (P2): Redis stream Conclave's consumer reads (same as the online path) ---
+REDIS_URL = os.environ.get("CAPTURE_REDIS_URL", os.environ.get("REDIS_URL", "redis://localhost:6379/0"))
+SEGMENT_STREAM = os.environ.get("CAPTURE_SEGMENT_STREAM", "transcription_segments")
+
+# --- in-person recording upload (P2): where capture sends the buffered recording (Conclave owns audio) ---
+CONCLAVE_AUDIO_CHUNK_URL = os.environ.get("CAPTURE_CONCLAVE_AUDIO_CHUNK_URL", "")
+CONCLAVE_AUDIO_CHUNK_TOKEN = os.environ.get("CAPTURE_CONCLAVE_AUDIO_CHUNK_TOKEN", "")

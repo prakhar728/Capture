@@ -40,10 +40,13 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from diarization import config
+from diarization.asr import NearWhisperTranscriber
 from diarization.audio import AudioDecodeError, decode_to_mono
 from diarization.diarize_only import segment_dict
 from diarization.enclave import get_attestation_quote
 from diarization.factory import DiarizerUnavailable, build_diarizer
+from diarization.inperson import InPersonSession
+from diarization.publisher import RedisPublisher
 
 log = logging.getLogger("capture-diarization")
 logging.basicConfig(level=logging.INFO)
@@ -105,6 +108,16 @@ def _run_diarize(audio, sr: int, workspace: str):
 @app.get("/health")
 def health() -> dict:
     return {"status": "ok", "engine": config.DIARIZATION_ENGINE, "version": config.SERVICE_VERSION}
+
+
+@app.get("/inperson")
+def inperson_page():
+    """Serve the in-person mic client (human-testing surface). Re-read per request for live edits."""
+    from pathlib import Path
+
+    from fastapi.responses import HTMLResponse
+    html = Path(__file__).parent / "clients" / "inperson_mic.html"
+    return HTMLResponse(html.read_text())
 
 
 @app.get("/attestation")
@@ -253,3 +266,72 @@ async def diarize_stream(ws: WebSocket, workspace: str = "default", tag: str = "
         await run_in_threadpool(diarizer.finish)   # abrupt disconnect: finalize internally
         trigger_postpass(np.concatenate(recording) if recording else np.zeros(0, np.float32),
                          workspace, sr)
+
+
+# ── in-person path (P2 + P3): browser room-mic → diarize + ASR + publish ──
+
+async def _upload_recording(audio: np.ndarray, sample_rate: int, uid: str) -> None:
+    """Upload the buffered in-person recording to Conclave (Conclave owns the audio + the identify embed)."""
+    url = config.CONCLAVE_AUDIO_CHUNK_URL
+    if not url or audio.size == 0:
+        return
+    import httpx
+    headers = {"Authorization": f"Bearer {config.CONCLAVE_AUDIO_CHUNK_TOKEN}"} if config.CONCLAVE_AUDIO_CHUNK_TOKEN else {}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
+            await client.post(f"{url.rstrip('/')}", headers=headers,
+                              files={"file": (f"{uid}.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
+                              data={"uid": uid})
+        log.info("in-person recording uploaded → Conclave [uid=%s, %.1fs]", uid, audio.size / sample_rate)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("recording upload for uid=%s failed: %s", uid, exc)
+
+
+@app.websocket("/v1/inperson/stream")
+async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", token: str | None = None):
+    """In-person single-mic session: int16 PCM 16 kHz frames in → speaker-attributed segments published.
+
+    One person opens one mic and streams the room here. Each finalized diarization span is transcribed
+    (NEAR Whisper) and published to Redis `transcription_segments` as `{...,"speaker":<local_speaker>}`,
+    which Conclave's existing consumer ingests. An empty binary frame (or disconnect) = meeting-end →
+    upload the recording to Conclave + fire the authoritative DiariZen post-pass. capture never identifies;
+    VFTE names `local_speaker` downstream. Auth via header or ?token= (browsers can't set WS headers).
+    """
+    presented = token or ""
+    hdr = ws.headers.get("authorization", "")
+    if hdr.startswith("Bearer "):
+        presented = hdr[len("Bearer "):]
+    if not _check_token(presented):
+        await ws.close(code=1008)
+        return
+    try:
+        diarizer = build_diarizer()
+    except DiarizerUnavailable:
+        await ws.close(code=1011)
+        return
+
+    sr = config.TARGET_SAMPLE_RATE
+    session = InPersonSession(diarizer=diarizer, asr=NearWhisperTranscriber(),
+                              publisher=RedisPublisher(), uid=uid, workspace=workspace, sample_rate=sr)
+    session.start()
+    await ws.accept()
+    try:
+        while True:
+            frame = await ws.receive_bytes()
+            if not frame:                          # empty frame = meeting-end
+                break
+            chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
+            # diarize → ASR (blocking HTTP) → publish runs off the event loop in a worker thread
+            for seg in await run_in_threadpool(session.feed, chunk):
+                await ws.send_json(seg)
+        for seg in await run_in_threadpool(session.finish):
+            await ws.send_json(seg)
+        rec = session.recording()
+        await _upload_recording(rec, sr, uid)
+        trigger_postpass(rec, workspace, sr)
+        await ws.send_json({"type": "done", "uid": uid})
+        await ws.close()
+    except WebSocketDisconnect:
+        rec = session.recording()
+        await _upload_recording(rec, sr, uid)
+        trigger_postpass(rec, workspace, sr)
