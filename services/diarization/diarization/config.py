@@ -86,3 +86,7 @@ SEGMENT_STREAM = os.environ.get("CAPTURE_SEGMENT_STREAM", "transcription_segment
 # --- in-person recording upload (P2): where capture sends the buffered recording (Conclave owns audio) ---
 CONCLAVE_AUDIO_CHUNK_URL = os.environ.get("CAPTURE_CONCLAVE_AUDIO_CHUNK_URL", "")
 CONCLAVE_AUDIO_CHUNK_TOKEN = os.environ.get("CAPTURE_CONCLAVE_AUDIO_CHUNK_TOKEN", "")
+
+# --- in-person finalize trigger: capture POSTs Conclave's meeting-completed webhook at meeting-end
+#     (online gets this from the bot; in-person has no bot) → Conclave finalizes (DiariZen + VFTE identity).
+CONCLAVE_WEBHOOK_URL = os.environ.get("CAPTURE_CONCLAVE_WEBHOOK_URL", "")

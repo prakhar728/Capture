@@ -271,7 +271,11 @@ async def diarize_stream(ws: WebSocket, workspace: str = "default", tag: str = "
 # ── in-person path (P2 + P3): browser room-mic → diarize + ASR + publish ──
 
 async def _upload_recording(audio: np.ndarray, sample_rate: int, uid: str) -> None:
-    """Upload the buffered in-person recording to Conclave (Conclave owns the audio + the identify embed)."""
+    """Upload the buffered in-person recording to Conclave (Conclave owns the audio + the identify embed).
+
+    Matches Conclave's POST /api/capture/audio-chunk contract: a `file` plus a `metadata` JSON (with
+    meeting_id + format), `chunk_seq`, and `is_final`. We send the whole recording as one final chunk.
+    """
     url = config.CONCLAVE_AUDIO_CHUNK_URL
     if not url or audio.size == 0:
         return
@@ -279,12 +283,35 @@ async def _upload_recording(audio: np.ndarray, sample_rate: int, uid: str) -> No
     headers = {"Authorization": f"Bearer {config.CONCLAVE_AUDIO_CHUNK_TOKEN}"} if config.CONCLAVE_AUDIO_CHUNK_TOKEN else {}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0)) as client:
-            await client.post(f"{url.rstrip('/')}", headers=headers,
-                              files={"file": (f"{uid}.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
-                              data={"uid": uid})
-        log.info("in-person recording uploaded → Conclave [uid=%s, %.1fs]", uid, audio.size / sample_rate)
+            resp = await client.post(
+                f"{url.rstrip('/')}", headers=headers,
+                files={"file": (f"{uid}.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
+                data={"metadata": json.dumps({"meeting_id": uid, "format": "wav"}),
+                      "chunk_seq": "0", "is_final": "true"})
+        log.info("in-person recording uploaded → Conclave [uid=%s, %.1fs, %s]",
+                 uid, audio.size / sample_rate, resp.status_code)
     except Exception as exc:  # noqa: BLE001
         log.warning("recording upload for uid=%s failed: %s", uid, exc)
+
+
+async def _notify_meeting_completed(uid: str, workspace: str) -> None:
+    """Tell Conclave the in-person meeting ended → it finalizes (materialize → DiariZen → VFTE identity).
+
+    Online meetings get this from the bot; in-person has no bot, so capture posts it. The workspace is
+    carried in the payload (in-person has no bot_invitation for Conclave to look it up from)."""
+    url = config.CONCLAVE_WEBHOOK_URL
+    if not url:
+        return
+    import httpx
+    payload = {"event_type": "meeting.completed",
+               "data": {"meeting": {"platform": "inperson", "native_meeting_id": uid,
+                                    "status": "completed", "workspace_id": workspace}}}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
+            resp = await client.post(url.rstrip("/"), json=payload)
+        log.info("meeting-completed → Conclave [uid=%s, %s]", uid, resp.status_code)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("meeting-completed notify for uid=%s failed: %s", uid, exc)
 
 
 @app.websocket("/v1/inperson/stream")
@@ -330,11 +357,13 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         for seg in await run_in_threadpool(session.finish):
             await ws.send_json(seg)
         rec = session.recording()
-        await _upload_recording(rec, sr, uid)
+        await _upload_recording(rec, sr, uid)            # store the audio in Conclave first…
+        await _notify_meeting_completed(uid, workspace)  # …then trigger finalize (DiariZen + VFTE identity)
         trigger_postpass(rec, workspace, sr)
         await ws.send_json({"type": "done", "uid": uid})
         await ws.close()
     except WebSocketDisconnect:
         rec = session.recording()
         await _upload_recording(rec, sr, uid)
+        await _notify_meeting_completed(uid, workspace)
         trigger_postpass(rec, workspace, sr)
