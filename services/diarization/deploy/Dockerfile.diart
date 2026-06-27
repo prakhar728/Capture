@@ -27,6 +27,7 @@ RUN pip install --no-cache-dir -r requirements-diart.txt \
 # app code (capture package layout) + the CAM++ linker model (unused by diart but harmless).
 COPY diarization ./diarization
 COPY service.py .
+COPY clients ./clients
 COPY models/campplus.onnx ./models/campplus.onnx
 
 # bake the diart models: gated pyannote/segmentation-3.0 (HF secret + terms accepted) + ungated wespeaker.
