@@ -59,10 +59,14 @@ class NearWhisperTranscriber:
 
         if not self._url:
             raise RuntimeError("CAPTURE_TRANSCRIPTION_SERVICE_URL unset — ASR not configured")
+        # The configured URL may be the base (…/near.ai) or already the full endpoint
+        # (…/v1/audio/transcriptions). Don't double the path.
+        base = self._url.rstrip("/")
+        endpoint = base if base.endswith("/v1/audio/transcriptions") else f"{base}/v1/audio/transcriptions"
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         with httpx.Client(timeout=self._timeout) as client:
             resp = client.post(
-                f"{self._url}/v1/audio/transcriptions",
+                endpoint,
                 headers=headers,
                 files={"file": ("span.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
                 data={"model": self._model, "response_format": "verbose_json"},

@@ -302,8 +302,14 @@ async def _notify_meeting_completed(uid: str, workspace: str) -> None:
     url = config.CONCLAVE_WEBHOOK_URL
     if not url:
         return
+    import uuid
+    from datetime import datetime, timezone
+
     import httpx
-    payload = {"event_type": "meeting.completed",
+    payload = {"event_id": f"inperson-{uid}-{uuid.uuid4().hex[:8]}",
+               "event_type": "meeting.completed",
+               "api_version": "1.0",
+               "created_at": datetime.now(timezone.utc).isoformat(),
                "data": {"meeting": {"platform": "inperson", "native_meeting_id": uid,
                                     "status": "completed", "workspace_id": workspace}}}
     try:
