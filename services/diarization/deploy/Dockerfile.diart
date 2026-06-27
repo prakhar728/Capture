@@ -19,10 +19,12 @@ WORKDIR /app
 # diart's torch 2.2.2 pin-set (CPU wheels — diart runs on CPU) + the server.
 RUN pip install --no-cache-dir torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
 COPY requirements-diart.txt .
-# requirements-diart.txt is engine-only (no server) — add the FastAPI server stack like Dockerfile.gpu gets
-# via requirements-diarizen.txt. (fastapi is NOT in requirements-diart.txt; service.py needs it.)
+# requirements-diart.txt is engine-only (no server/runtime). Add the full service runtime stack the
+# in-person path needs (the GPU image gets these via requirements-diarizen.txt): FastAPI server +
+# httpx (ASR client) + redis (segment publisher) + python-dotenv (config).
 RUN pip install --no-cache-dir -r requirements-diart.txt \
-    "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.30" "python-multipart>=0.0.9"
+    "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.30" "python-multipart>=0.0.9" \
+    "httpx>=0.27" "redis>=5.0" "python-dotenv>=1.0"
 
 # app code (capture package layout) + the CAM++ linker model (unused by diart but harmless).
 COPY diarization ./diarization
