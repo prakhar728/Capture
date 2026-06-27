@@ -313,8 +313,11 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     sr = config.TARGET_SAMPLE_RATE
     session = InPersonSession(diarizer=diarizer, asr=NearWhisperTranscriber(),
                               publisher=RedisPublisher(), uid=uid, workspace=workspace, sample_rate=sr)
-    session.start()
+    # Accept FIRST to complete the WS handshake immediately, THEN load the diarizer model — start()
+    # builds the diart pipeline (seconds, blocking), and doing it before accept() stalls the handshake
+    # so the browser times the socket out before we ever accept it.
     await ws.accept()
+    await run_in_threadpool(session.start)
     try:
         while True:
             frame = await ws.receive_bytes()
