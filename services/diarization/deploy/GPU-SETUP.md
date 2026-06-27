@@ -10,7 +10,7 @@
 ## Variables
 ```bash
 BOX=ionet@<NEW_IP>          # the fresh GPU box (port 22)
-LOCAL=/Users/prakharojha/Desktop/me/personal/shape-rotator-all/capture-acoustic-diarization/services/diarization
+LOCAL=/Users/prakharojha/Desktop/me/personal/shape-rotator-all/capture/services/diarization
 ```
 
 ## 0. SSH access (do this once per box)
