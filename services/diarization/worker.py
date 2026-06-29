@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 
 from diarization import config, jobqueue
@@ -138,5 +139,109 @@ def run_worker() -> None:  # pragma: no cover — the live loop; the unit-tested
             time.sleep(1)
 
 
+# ── HTTP-fronted claim transport (Option A: off-CVM GPU worker, outbound :443 only) ──────────────
+
+def http_claim(base_url: str, *, consumer: str) -> dict | None:
+    """Claim the next job from Conclave's HTTP-fronted queue. None when the queue is empty (204)."""
+    import httpx
+
+    headers = {"Authorization": f"Bearer {config.DIARIZE_CLAIM_TOKEN}"} if config.DIARIZE_CLAIM_TOKEN else {}
+    resp = httpx.post(f"{base_url.rstrip('/')}/claim", headers=headers, json={"consumer": consumer},
+                      timeout=config.DIARIZE_CLAIM_TIMEOUT)
+    if resp.status_code == 204:
+        return None
+    resp.raise_for_status()
+    return resp.json()
+
+
+def http_heartbeat(base_url: str, job_id: str) -> None:
+    """Extend a claimed job's lease (best-effort — a missed beat just risks an earlier reclaim)."""
+    import httpx
+
+    headers = {"Authorization": f"Bearer {config.DIARIZE_CLAIM_TOKEN}"} if config.DIARIZE_CLAIM_TOKEN else {}
+    httpx.post(f"{base_url.rstrip('/')}/{job_id}/heartbeat", headers=headers,
+               timeout=config.DIARIZE_CLAIM_TIMEOUT)
+
+
+def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_audio,
+                     post=post_result, heartbeat=http_heartbeat) -> str:
+    """Run ONE already-claimed job (HTTP mode). Returns "done" | "skipped".
+
+    No Redis on this side: the server bumped attempts + marked processing at claim time and acks on
+    the result POST. A raise here propagates → the caller logs it and the server-side reclaimer
+    re-offers the job (its lease goes idle once the heartbeats stop). A background thread heartbeats
+    the lease during the (long, GPU-bound) diarize so the reclaimer won't double-offer a live job.
+    """
+    job_id = job.get("job_id")
+    payload = job.get("payload") or {}
+    audio_ref = payload.get("audio_ref")
+    callback_url = payload.get("callback_url")
+    workspace = payload.get("workspace") or "post"
+    authoritative = str(payload.get("authoritative", "1")) == "1"
+
+    if not audio_ref or not callback_url:
+        log.warning("worker(http): job %s missing audio_ref/callback_url — skipping", job_id)
+        return "skipped"
+
+    stop = threading.Event()
+
+    def _beat() -> None:
+        while not stop.wait(config.DIARIZE_HEARTBEAT_SEC):
+            try:
+                heartbeat(base_url, job_id)
+            except Exception:  # noqa: BLE001 — a dropped beat is non-fatal (worst case: early reclaim)
+                log.debug("worker(http): heartbeat failed for %s", job_id)
+
+    beat = threading.Thread(target=_beat, daemon=True)
+    beat.start()
+    t0 = time.monotonic()
+    try:
+        audio_bytes = fetch(audio_ref)
+        audio = decode_to_mono(audio_bytes)
+        diar = diarizer or build_diarizer()
+        transcript = run_diarize(audio, workspace, diarizer=diar)
+        segments = transcript.get("segments", [])
+        post(callback_url, job_id, segments, authoritative)   # server xacks the stream entry here
+        log.info("worker(http): job %s done (%d segs, %.1fs)", job_id, len(segments),
+                 time.monotonic() - t0)
+        return "done"
+    finally:
+        stop.set()
+
+
+def run_http_worker() -> None:  # pragma: no cover — the live loop; process_http_job is the tested unit
+    logging.basicConfig(level=logging.INFO)
+    base = config.DIARIZE_JOBS_BASE_URL
+    consumer = config.DIARIZE_JOBS_CONSUMER
+    log.info("worker(http): claiming from %s as %s (engine=%s)", base, consumer,
+             config.DIARIZATION_ENGINE)
+    while True:
+        try:
+            job = http_claim(base, consumer=consumer)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:  # noqa: BLE001 — claim is over a flaky :443 proxy; retry with a gap
+            log.warning("worker(http): claim error (%s) — retrying", e)
+            time.sleep(config.DIARIZE_CLAIM_POLL_SEC)
+            continue
+        if not job:
+            time.sleep(config.DIARIZE_CLAIM_POLL_SEC)
+            continue
+        try:
+            process_http_job(job, base_url=base)
+        except KeyboardInterrupt:
+            break
+        except Exception:  # noqa: BLE001 — left un-acked server-side → reclaimed + retried later
+            log.exception("worker(http): job %s failed — left for server reclaim", job.get("job_id"))
+
+
+def main() -> None:  # pragma: no cover
+    """HTTP-claim mode when CAPTURE_DIARIZE_JOBS_BASE_URL is set, else direct-Redis mode."""
+    if config.DIARIZE_JOBS_BASE_URL:
+        run_http_worker()
+    else:
+        run_worker()
+
+
 if __name__ == "__main__":  # pragma: no cover
-    run_worker()
+    main()

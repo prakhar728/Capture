@@ -106,3 +106,16 @@ DIARIZE_JOBS_BLOCK_MS = int(os.environ.get("CAPTURE_DIARIZE_JOBS_BLOCK_MS", "500
 AUDIO_FETCH_TOKEN = os.environ.get("CAPTURE_AUDIO_FETCH_TOKEN", "")
 RESULT_CALLBACK_TOKEN = os.environ.get("CAPTURE_DIARIZE_RESULT_TOKEN", "")
 AUDIO_FETCH_TIMEOUT = float(os.environ.get("CAPTURE_AUDIO_FETCH_TIMEOUT", "120"))
+
+# --- Task #16 HTTP-fronted claim transport (Option A): PROD path for an off-CVM GPU worker ---------
+# When CAPTURE_DIARIZE_JOBS_BASE_URL is set, the worker runs in HTTP-claim mode: it has NO Redis and
+# dials OUT to Conclave's public gateway over :443 (no SSH into the CVM, no exposed Redis). It claims
+# jobs at `{base}/claim`, keeps the lease warm with `{base}/{job_id}/heartbeat`, fetches the audio by
+# reference, and POSTs the result to the job payload's callback_url (the server acks the stream entry).
+# Empty → direct-Redis mode (REDIS_URL), the local/co-located path. Base e.g. https://<conclave>/api/diarize/jobs.
+DIARIZE_JOBS_BASE_URL = os.environ.get("CAPTURE_DIARIZE_JOBS_BASE_URL", "")
+# The claim/heartbeat bearer = Conclave's worker service token (same value as RESULT_CALLBACK_TOKEN).
+DIARIZE_CLAIM_TOKEN = os.environ.get("CAPTURE_DIARIZE_RESULT_TOKEN", "")
+DIARIZE_CLAIM_POLL_SEC = float(os.environ.get("CAPTURE_DIARIZE_CLAIM_POLL_SEC", "2.0"))   # idle poll gap
+DIARIZE_HEARTBEAT_SEC = float(os.environ.get("CAPTURE_DIARIZE_HEARTBEAT_SEC", "30.0"))    # lease keep-alive
+DIARIZE_CLAIM_TIMEOUT = float(os.environ.get("CAPTURE_DIARIZE_CLAIM_TIMEOUT", "30"))      # per-HTTP-call timeout
