@@ -90,3 +90,19 @@ CONCLAVE_AUDIO_CHUNK_TOKEN = os.environ.get("CAPTURE_CONCLAVE_AUDIO_CHUNK_TOKEN"
 # --- in-person finalize trigger: capture POSTs Conclave's meeting-completed webhook at meeting-end
 #     (online gets this from the bot; in-person has no bot) → Conclave finalizes (DiariZen + VFTE identity).
 CONCLAVE_WEBHOOK_URL = os.environ.get("CAPTURE_CONCLAVE_WEBHOOK_URL", "")
+
+# --- diarization JOB QUEUE (Task #16): durable Redis-Streams worker mode -------------------------
+# The worker XREADGROUPs `diarize_jobs` (on the SAME Redis as Conclave — REDIS_URL), fetches the
+# recording by reference (audio_ref → Conclave's service-token-gated audio endpoint), runs the engine,
+# and POSTs `{job_id, segments}` to the job's callback_url. The stream/group/hash names + payload shape
+# are a wire contract shared with Conclave's connectors/jobs/queue.py — keep them in sync.
+DIARIZE_JOBS_STREAM = os.environ.get("CAPTURE_DIARIZE_JOBS_STREAM", "diarize_jobs")
+DIARIZE_JOBS_GROUP = os.environ.get("CAPTURE_DIARIZE_JOBS_GROUP", "diarize-workers")
+DIARIZE_JOBS_CONSUMER = os.environ.get("CAPTURE_DIARIZE_JOBS_CONSUMER", "diarize-worker-1")
+DIARIZE_JOBS_MAX_ATTEMPTS = int(os.environ.get("CAPTURE_DIARIZE_JOBS_MAX_ATTEMPTS", "3"))
+DIARIZE_JOBS_RECLAIM_IDLE_MS = int(os.environ.get("CAPTURE_DIARIZE_JOBS_RECLAIM_IDLE_MS", "60000"))
+DIARIZE_JOBS_BLOCK_MS = int(os.environ.get("CAPTURE_DIARIZE_JOBS_BLOCK_MS", "5000"))
+# Bearer the worker presents to Conclave's audio-fetch endpoint + result callback (best-effort auth).
+AUDIO_FETCH_TOKEN = os.environ.get("CAPTURE_AUDIO_FETCH_TOKEN", "")
+RESULT_CALLBACK_TOKEN = os.environ.get("CAPTURE_DIARIZE_RESULT_TOKEN", "")
+AUDIO_FETCH_TIMEOUT = float(os.environ.get("CAPTURE_AUDIO_FETCH_TIMEOUT", "120"))
