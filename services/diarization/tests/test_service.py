@@ -131,6 +131,46 @@ def test_inperson_ws_publishes_speaker_attributed_then_done(client, monkeypatch)
     assert pub.published, "segments must hit the Redis publisher"
 
 
+def _run_inperson_ws(client, monkeypatch, query: str):
+    """Drive a full in-person WS session, recording upload/notify calls (Task #30)."""
+    from diarization.publisher import InMemoryPublisher
+
+    monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
+        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+    monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "")
+    calls = {"upload": 0, "notify": []}
+
+    async def _fake_upload(audio, sr, uid):
+        calls["upload"] += 1
+
+    async def _fake_notify(uid, workspace, store_audio=True):
+        calls["notify"].append(store_audio)
+
+    monkeypatch.setattr(service, "_upload_recording", _fake_upload)
+    monkeypatch.setattr(service, "_notify_meeting_completed", _fake_notify)
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    with client.websocket_connect(f"/v1/inperson/stream?{query}&token={TOKEN}") as ws:
+        for _ in range(4):
+            ws.send_bytes(frame)
+        ws.send_bytes(b"")
+        while ws.receive_json().get("type") != "done":
+            pass
+    return calls
+
+
+def test_inperson_store_audio_false_skips_upload_but_notifies(client, monkeypatch):
+    calls = _run_inperson_ws(client, monkeypatch, "uid=m1&workspace=ws1&store_audio=false")
+    assert calls["upload"] == 0          # audio NEVER transmitted when storage is off
+    assert calls["notify"] == [False]    # finalize still fires, carrying the decision
+
+
+def test_inperson_store_audio_default_uploads(client, monkeypatch):
+    calls = _run_inperson_ws(client, monkeypatch, "uid=m1&workspace=ws1")
+    assert calls["upload"] == 1          # default ON → audio stored
+    assert calls["notify"] == [True]
+
+
 def test_inperson_ws_rejects_bad_token(client):
     with pytest.raises(Exception):
         with client.websocket_connect("/v1/inperson/stream?uid=m1&token=wrong") as ws:

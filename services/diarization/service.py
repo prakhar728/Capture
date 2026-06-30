@@ -294,11 +294,12 @@ async def _upload_recording(audio: np.ndarray, sample_rate: int, uid: str) -> No
         log.warning("recording upload for uid=%s failed: %s", uid, exc)
 
 
-async def _notify_meeting_completed(uid: str, workspace: str) -> None:
+async def _notify_meeting_completed(uid: str, workspace: str, store_audio: bool = True) -> None:
     """Tell Conclave the in-person meeting ended → it finalizes (materialize → DiariZen → VFTE identity).
 
     Online meetings get this from the bot; in-person has no bot, so capture posts it. The workspace is
-    carried in the payload (in-person has no bot_invitation for Conclave to look it up from)."""
+    carried in the payload (in-person has no bot_invitation for Conclave to look it up from). `store_audio`
+    (Task #30) is forwarded so Conclave can record the read-side player signal even when audio is dropped."""
     url = config.CONCLAVE_WEBHOOK_URL
     if not url:
         return
@@ -311,7 +312,8 @@ async def _notify_meeting_completed(uid: str, workspace: str) -> None:
                "api_version": "1.0",
                "created_at": datetime.now(timezone.utc).isoformat(),
                "data": {"meeting": {"platform": "inperson", "native_meeting_id": uid,
-                                    "status": "completed", "workspace_id": workspace}}}
+                                    "status": "completed", "workspace_id": workspace,
+                                    "store_audio": store_audio}}}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(30.0)) as client:
             resp = await client.post(url.rstrip("/"), json=payload)
@@ -321,7 +323,8 @@ async def _notify_meeting_completed(uid: str, workspace: str) -> None:
 
 
 @app.websocket("/v1/inperson/stream")
-async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", token: str | None = None):
+async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", token: str | None = None,
+                          store_audio: str = "true"):
     """In-person single-mic session: int16 PCM 16 kHz frames in → speaker-attributed segments published.
 
     One person opens one mic and streams the room here. Each finalized diarization span is transcribed
@@ -337,6 +340,9 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     if not _check_token(presented):
         await ws.close(code=1008)
         return
+    # Task #30: store-audio toggle (default ON). When false we never transmit the recording to
+    # Conclave (don't even upload) — the transcript is still produced and finalize still fires.
+    store = (store_audio or "true").lower() != "false"
     try:
         diarizer = build_diarizer()
     except DiarizerUnavailable:
@@ -363,13 +369,15 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         for seg in await run_in_threadpool(session.finish):
             await ws.send_json(seg)
         rec = session.recording()
-        await _upload_recording(rec, sr, uid)            # store the audio in Conclave first…
-        await _notify_meeting_completed(uid, workspace)  # …then trigger finalize (DiariZen + VFTE identity)
+        if store:
+            await _upload_recording(rec, sr, uid)        # store the audio in Conclave first…
+        await _notify_meeting_completed(uid, workspace, store)  # …then trigger finalize (DiariZen + VFTE)
         trigger_postpass(rec, workspace, sr)
         await ws.send_json({"type": "done", "uid": uid})
         await ws.close()
     except WebSocketDisconnect:
         rec = session.recording()
-        await _upload_recording(rec, sr, uid)
-        await _notify_meeting_completed(uid, workspace)
+        if store:
+            await _upload_recording(rec, sr, uid)
+        await _notify_meeting_completed(uid, workspace, store)
         trigger_postpass(rec, workspace, sr)
