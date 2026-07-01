@@ -47,6 +47,7 @@ from diarization.enclave import get_attestation_quote
 from diarization.factory import DiarizerUnavailable, build_diarizer
 from diarization.inperson import InPersonSession
 from diarization.publisher import RedisPublisher
+from diarization.stream_token import verify_stream_token
 
 log = logging.getLogger("capture-diarization")
 logging.basicConfig(level=logging.INFO)
@@ -63,6 +64,16 @@ def _check_token(presented: str) -> bool:
     if not _TOKEN:
         return False
     return hmac.compare_digest(presented, _TOKEN)
+
+
+def _ws_authorized(presented: str, workspace: str) -> bool:
+    """WS auth gate: accept EITHER the legacy static token (CAPTURE_DIARIZE_TOKEN) OR a
+    valid per-user signed stream token (TASK-22) whose `ws` matches this connection's
+    workspace. The signed path needs CAPTURE_STREAM_TOKEN_SECRET; when that's unset it's
+    simply disabled and only the legacy token works (back-compat)."""
+    if _check_token(presented):
+        return True
+    return verify_stream_token(presented, expected_workspace=workspace) is not None
 
 
 def require_token(authorization: str = Header(default="")) -> None:
@@ -230,7 +241,7 @@ async def diarize_stream(ws: WebSocket, workspace: str = "default", tag: str = "
     hdr = ws.headers.get("authorization", "")
     if hdr.startswith("Bearer "):
         presented = hdr[len("Bearer "):]
-    if not _check_token(presented):
+    if not _ws_authorized(presented, workspace):
         await ws.close(code=1008)  # policy violation (auth)
         return
     try:
@@ -334,7 +345,7 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     hdr = ws.headers.get("authorization", "")
     if hdr.startswith("Bearer "):
         presented = hdr[len("Bearer "):]
-    if not _check_token(presented):
+    if not _ws_authorized(presented, workspace):
         await ws.close(code=1008)
         return
     try:
