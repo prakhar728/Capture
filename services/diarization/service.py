@@ -57,6 +57,10 @@ _TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
 # Heartbeat cadence while a batch engine runs — keeps a TEE gateway from dropping the (minutes-long)
 # diarize as idle. Must be < the gateway idle timeout; 8s is comfortably under typical proxy defaults.
 _HEARTBEAT_SEC = float(os.environ.get("CAPTURE_DIARIZE_HEARTBEAT_SEC", "8"))
+# Deliberate-abort close code from the browser (application range 3000-4999). A stream
+# that closes with this code is a user CANCEL → skip finalize entirely so a canceled
+# recording never enters the pipeline. A genuine drop (1006/1001) still finalizes.
+CANCEL_CLOSE_CODE = 4001
 
 
 def _check_token(presented: str) -> bool:
@@ -375,7 +379,13 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         trigger_postpass(rec, workspace, sr)
         await ws.send_json({"type": "done", "uid": uid})
         await ws.close()
-    except WebSocketDisconnect:
+    except WebSocketDisconnect as exc:
+        # Deliberate cancel (client closed with 4001): abort WITHOUT finalizing so a
+        # canceled recording never enters the pipeline — no upload, no meeting-completed
+        # webhook, no post-pass. A genuine drop (1006/1001) still finalizes below.
+        if exc.code == CANCEL_CLOSE_CODE:
+            log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)
+            return
         rec = session.recording()
         if store:
             await _upload_recording(rec, sr, uid)

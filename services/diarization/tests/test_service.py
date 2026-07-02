@@ -171,6 +171,38 @@ def test_inperson_store_audio_default_uploads(client, monkeypatch):
     assert calls["notify"] == [True]
 
 
+def test_inperson_cancel_skips_finalize(client, monkeypatch):
+    """A client CANCEL (WS close 4001) must NOT upload, notify, or post-pass —
+    a canceled recording never enters the transcription pipeline."""
+    from diarization.publisher import InMemoryPublisher
+
+    monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
+        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+    monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "")
+    calls = {"upload": 0, "notify": 0, "postpass": 0}
+
+    async def _fake_upload(audio, sr, uid):
+        calls["upload"] += 1
+
+    async def _fake_notify(uid, workspace, store_audio=True):
+        calls["notify"] += 1
+
+    monkeypatch.setattr(service, "_upload_recording", _fake_upload)
+    monkeypatch.setattr(service, "_notify_meeting_completed", _fake_notify)
+    monkeypatch.setattr(service, "trigger_postpass",
+                        lambda *a, **k: calls.__setitem__("postpass", calls["postpass"] + 1))
+
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    with client.websocket_connect(f"/v1/inperson/stream?uid=m1&workspace=ws1&token={TOKEN}") as ws:
+        ws.send_bytes(frame)
+        ws.close(code=service.CANCEL_CLOSE_CODE)  # deliberate abort, NOT the empty end-frame
+
+    assert calls["upload"] == 0
+    assert calls["notify"] == 0
+    assert calls["postpass"] == 0
+
+
 def test_inperson_ws_rejects_bad_token(client):
     with pytest.raises(Exception):
         with client.websocket_connect("/v1/inperson/stream?uid=m1&token=wrong") as ws:
