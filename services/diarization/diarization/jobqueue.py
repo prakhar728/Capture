@@ -30,7 +30,15 @@ def get_client():
         return None
     import redis
 
-    return redis.from_url(config.REDIS_URL, decode_responses=True)
+    # socket_keepalive + health_check_interval keep the connection alive over an
+    # SSH reverse tunnel (idle blocking reads otherwise go stale → jobs never
+    # deliver). health_check pings on reuse and reconnects a dead socket.
+    return redis.from_url(
+        config.REDIS_URL,
+        decode_responses=True,
+        socket_keepalive=True,
+        health_check_interval=30,
+    )
 
 
 def ensure_group(client, *, stream: str = None, group: str = None) -> None:
