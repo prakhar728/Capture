@@ -55,6 +55,8 @@ class NearWhisperTranscriber:
         self._timeout = timeout
 
     def transcribe(self, audio: np.ndarray, sample_rate: int) -> str:
+        import time
+
         import httpx
 
         if not self._url:
@@ -64,16 +66,27 @@ class NearWhisperTranscriber:
         base = self._url.rstrip("/")
         endpoint = base if base.endswith("/v1/audio/transcriptions") else f"{base}/v1/audio/transcriptions"
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
-        with httpx.Client(timeout=self._timeout) as client:
-            resp = client.post(
-                endpoint,
-                headers=headers,
-                files={"file": ("span.wav", _wav_bytes(audio, sample_rate), "audio/wav")},
-                data={"model": self._model, "response_format": "verbose_json"},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        return _text_from_payload(payload)
+        wav = _wav_bytes(audio, sample_rate)
+        # Retry transient transport errors (TLS EOF / connect resets) — a single flaky ASR
+        # call must not bubble up and tear down the live capture WS. Each attempt uses a
+        # fresh client/connection.
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                with httpx.Client(timeout=self._timeout) as client:
+                    resp = client.post(
+                        endpoint,
+                        headers=headers,
+                        files={"file": ("span.wav", wav, "audio/wav")},
+                        data={"model": self._model, "response_format": "verbose_json"},
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
+                return _text_from_payload(payload)
+            except httpx.TransportError as exc:  # ConnectError/ReadError/RemoteProtocolError — transient
+                last_exc = exc
+                time.sleep(0.4 * (attempt + 1))
+        raise last_exc  # exhausted retries — caller (inperson._transcribe_span) skips the span
 
 
 def _text_from_payload(payload: dict) -> str:

@@ -16,9 +16,12 @@ Conclave at meeting-end.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 
 import numpy as np
+
+log = logging.getLogger("capture-diarization.inperson")
 
 from diarization import config
 from diarization.asr import Transcriber
@@ -96,7 +99,12 @@ class InPersonSession:
         audio = self._slice(span.start, span.end)
         if audio.size == 0:
             return None
-        text = self._asr.transcribe(audio, self._sr).strip()
+        try:
+            text = self._asr.transcribe(audio, self._sr).strip()
+        except Exception as exc:  # noqa: BLE001 — a failed ASR span must NOT tear down the live session
+            log.warning("inperson: ASR failed for span %.2f-%.2f (%s) — skipping span",
+                        span.start, span.end, exc)
+            return None
         if not text:
             return None
         seg = {
