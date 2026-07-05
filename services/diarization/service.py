@@ -361,6 +361,19 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     # so the browser times the socket out before we ever accept it.
     await ws.accept()
     await run_in_threadpool(session.start)
+
+    async def _safe_send(payload) -> bool:
+        """Best-effort send. A dropped/closed socket must NEVER crash the handler:
+        if send raises (e.g. 'websocket.send after close' when the client/gateway
+        drops mid-stream), we return False and still finalize below — otherwise a
+        transient WS drop skips upload+DiariZen and the whole recording is lost."""
+        try:
+            await ws.send_json(payload)
+            return True
+        except (RuntimeError, WebSocketDisconnect, ConnectionError):
+            return False
+
+    cancelled = False
     try:
         while True:
             frame = await ws.receive_bytes()
@@ -368,26 +381,34 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
                 break
             chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
             # diarize → ASR (blocking HTTP) → publish runs off the event loop in a worker thread
+            dropped = False
             for seg in await run_in_threadpool(session.feed, chunk):
-                await ws.send_json(seg)
-        for seg in await run_in_threadpool(session.finish):
-            await ws.send_json(seg)
-        rec = session.recording()
-        if store:
-            await _upload_recording(rec, sr, uid)        # store the audio in Conclave first…
-        await _notify_meeting_completed(uid, workspace, store)  # …then trigger finalize (DiariZen + VFTE)
-        trigger_postpass(rec, workspace, sr)
-        await ws.send_json({"type": "done", "uid": uid})
-        await ws.close()
+                if not await _safe_send(seg):      # client gone mid-stream
+                    dropped = True
+                    break
+            if dropped:
+                break                              # → fall through to finalize (salvage the recording)
     except WebSocketDisconnect as exc:
         # Deliberate cancel (client closed with 4001): abort WITHOUT finalizing so a
-        # canceled recording never enters the pipeline — no upload, no meeting-completed
-        # webhook, no post-pass. A genuine drop (1006/1001) still finalizes below.
+        # canceled recording never enters the pipeline — no upload, no webhook, no post-pass.
         if exc.code == CANCEL_CLOSE_CODE:
             log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)
-            return
-        rec = session.recording()
-        if store:
-            await _upload_recording(rec, sr, uid)
-        await _notify_meeting_completed(uid, workspace, store)
-        trigger_postpass(rec, workspace, sr)
+            cancelled = True
+    if cancelled:
+        return
+
+    # ── Finalize — COMMON to a clean stop (empty frame) AND a genuine mid-stream drop
+    #    (1006/1001/send-after-close). Only a deliberate 4001 cancel skips it. Every
+    #    client send here is best-effort; the upload + webhook + post-pass are what matter. ──
+    for seg in await run_in_threadpool(session.finish):
+        await _safe_send(seg)
+    rec = session.recording()
+    if store:
+        await _upload_recording(rec, sr, uid)        # store the audio in Conclave first…
+    await _notify_meeting_completed(uid, workspace, store)  # …then trigger finalize (DiariZen + VFTE)
+    trigger_postpass(rec, workspace, sr)
+    await _safe_send({"type": "done", "uid": uid})
+    try:
+        await ws.close()
+    except Exception:  # noqa: BLE001 — already closed / dropped
+        pass
