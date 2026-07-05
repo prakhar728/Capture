@@ -17,7 +17,10 @@ RUN apt-get update \
 WORKDIR /app
 
 # diart's torch 2.2.2 pin-set (CPU wheels — diart runs on CPU) + the server.
-RUN pip install --no-cache-dir torch==2.2.2 torchaudio==2.2.2 --index-url https://download.pytorch.org/whl/cpu
+# torchvision MUST be pinned here from the CPU index too — otherwise a transitive dep (pyannote →
+# pytorch_lightning → torchmetrics) pulls torchvision from PyPI (a non-+cpu ABI build), which mismatches
+# torch 2.2.2+cpu and fails to register `torchvision::nms` → the diarizer build crashes on every WS connect.
+RUN pip install --no-cache-dir torch==2.2.2 torchaudio==2.2.2 torchvision==0.17.2 --index-url https://download.pytorch.org/whl/cpu
 COPY requirements-diart.txt .
 # requirements-diart.txt is engine-only (no server/runtime). Add the full service runtime stack the
 # in-person path needs (the GPU image gets these via requirements-diarizen.txt): FastAPI server +
