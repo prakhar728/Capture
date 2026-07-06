@@ -107,3 +107,72 @@ def test_absolute_stamps_when_clock_given():
     s.start(); out = s.feed(_ramp(1.0, 0.3)); out += s.finish()
     seg = out[0]
     assert seg["absolute_start_time"] == "T0.0" and seg["absolute_end_time"] == "T1.0"
+
+
+# ── decoupled API (the live WS path): feed_audio (reader) never ASRs; transcribe_and_publish (consumer) does ──
+
+def test_feed_audio_buffers_and_diarizes_but_does_NOT_asr():
+    """The core invariant of the fix: the reader's per-frame call must NOT touch ASR or publish —
+    otherwise it would block on NEAR Whisper and stall the socket (the prod ~60-70s drop)."""
+    d = MockDiarizer([Segment(0.0, 1.0, "speaker0"), Segment(1.0, 2.0, "speaker1")])
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    spans = s.feed_audio(_ramp(2.0, 0.2))
+    assert [sp.local_speaker for sp in spans] == ["speaker0", "speaker1"]  # spans returned…
+    assert asr.calls == []          # …but ASR was NOT invoked (no blocking in the reader)
+    assert pub.published == []       # …and nothing published yet
+    assert s.recording().shape[0] == 2 * SR   # audio IS buffered losslessly
+
+
+def test_transcribe_and_publish_runs_asr_and_publishes():
+    d = MockDiarizer([Segment(0.0, 1.0, "speaker0")])
+    asr, pub = _FakeASR({0: "hello world"}), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    (span,) = s.feed_audio(_ramp(1.0, 0.3))
+    seg = s.transcribe_and_publish(span)
+    assert seg is not None and seg["text"] == "hello world" and seg["speaker"] == "speaker0"
+    assert len(asr.calls) == 1                       # ASR ran on the consumer side
+    assert pub.published == [{"type": "transcription", "uid": "m1", "segments": [seg]}]
+
+
+def test_decoupled_path_matches_coupled_output_and_slices():
+    """feed_audio + transcribe_and_publish per span == the old coupled feed(), incl. per-span audio slices."""
+    d = MockDiarizer([Segment(0.0, 1.0, "s0"), Segment(1.0, 2.0, "s1")])
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    audio = np.concatenate([_ramp(1.0, 0.1), _ramp(1.0, 0.9)])   # span0 = 0.1s, span1 = 0.9s
+    segs = [s.transcribe_and_publish(sp) for sp in s.feed_audio(audio)]
+    assert [seg["speaker"] for seg in segs] == ["s0", "s1"]
+    # each span was handed its OWN slice of the growing buffer
+    assert np.allclose(asr.calls[0], 0.1) and np.allclose(asr.calls[1], 0.9)
+
+
+def test_finish_diarize_returns_trailing_spans_without_asr():
+    d = MockDiarizer([Segment(0.0, 1.0, "s0")])
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    s.feed_audio(_ramp(1.0, 0.3))
+    trailing = s.finish_diarize()
+    assert asr.calls == [] and pub.published == []    # finish_diarize is ASR-free too
+    assert s.finish_diarize() == []                    # idempotent after end
+
+
+def test_short_span_via_consumer_returns_none_and_skips_publish():
+    d = MockDiarizer([Segment(0.0, 0.2, "s0")])       # 0.2s < _MIN_ASR_SEC
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    (span,) = s.feed_audio(_ramp(1.0, 0.3))
+    assert s.transcribe_and_publish(span) is None
+    assert pub.published == []
+
+
+def test_feed_audio_before_start_raises():
+    import pytest
+    s = _session(MockDiarizer([]), _FakeASR(), InMemoryPublisher())
+    with pytest.raises(RuntimeError):
+        s.feed_audio(_ramp(1.0, 0.1))

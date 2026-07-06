@@ -274,6 +274,12 @@ async def diarize_stream(ws: WebSocket, workspace: str = "default", tag: str = "
 
 # ── in-person path (P2 + P3): browser room-mic → diarize + ASR + publish ──
 
+# Producer/consumer knobs for the live WS (see inperson_stream). The reader never blocks on ASR; it
+# hands finalized diarization spans to a bounded queue that a separate ASR task drains. Overflow drops the
+# OLDEST un-transcribed span so the live preview stays current — lossless audio + DiariZen make it safe.
+_SPAN_QUEUE_MAX = 64          # max un-transcribed spans buffered before we start dropping the oldest
+_FINALIZE_DRAIN_SEC = 8.0     # at Stop, best-effort drain the live queue this long, then fire the authoritative path
+
 async def _upload_recording(audio: np.ndarray, sample_rate: int, uid: str) -> None:
     """Upload the buffered in-person recording to Conclave (Conclave owns the audio + the identify embed).
 
@@ -373,6 +379,60 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         except (RuntimeError, WebSocketDisconnect, ConnectionError):
             return False
 
+    # ── Producer / consumer split — the fix for the ~60-70s prod WS drop ──────────────────────────
+    # PROBLEM: doing diarize→ASR→publish inline in the read loop meant the reader stopped draining the
+    # socket for as long as NEAR Whisper took (20s+). Behind the Phala gateway (a reverse proxy that won't
+    # hold a WS whose backend has stalled), that lag aged the connection out around a minute. Locally it
+    # survived only because localhost tolerates a stalled reader; the gateway does not.
+    # FIX: the READER does only fast, lossless work per frame — buffer the audio + diarize — then hands
+    # each finalized span to `span_q` and immediately reads the next frame. It NEVER awaits ASR, so the
+    # socket is always drained at realtime and can't age out. A SEPARATE consumer task runs the slow ASR
+    # off to the side. The live transcript is therefore best-effort: if ASR falls behind and the queue
+    # fills, the OLDEST un-transcribed spans are dropped to keep the preview current — NOTHING is lost,
+    # because the full audio is buffered and DiariZen re-transcribes it authoritatively at meeting-end.
+    span_q: asyncio.Queue = asyncio.Queue(maxsize=_SPAN_QUEUE_MAX)
+
+    async def _asr_consumer() -> None:
+        """Drain diarized spans → ASR (slow, off the reader) → publish + best-effort live send.
+        `None` is the stop sentinel enqueued at finalize once all trailing spans are queued."""
+        while True:
+            span = await span_q.get()
+            try:
+                if span is None:
+                    return
+                seg = await run_in_threadpool(session.transcribe_and_publish, span)
+                if seg is not None:
+                    await _safe_send(seg)           # live preview to the client (best-effort)
+            finally:
+                span_q.task_done()
+
+    def _enqueue(span) -> None:
+        """Non-blocking hand-off. If ASR is behind and the queue is full, evict the OLDEST un-transcribed
+        span (keep the preview current) rather than block the reader — blocking would re-stall the socket
+        and reintroduce the exact drop we're fixing."""
+        try:
+            span_q.put_nowait(span)
+        except asyncio.QueueFull:
+            try:
+                span_q.get_nowait()
+                span_q.task_done()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                span_q.put_nowait(span)
+            except asyncio.QueueFull:
+                pass
+
+    async def _stop_consumer() -> None:
+        """Cancel the ASR task and await its unwind (suppress the cancellation)."""
+        asr_task.cancel()
+        try:
+            await asr_task
+        except asyncio.CancelledError:
+            pass
+
+    asr_task = asyncio.create_task(_asr_consumer())
+
     cancelled = False
     try:
         while True:
@@ -380,14 +440,10 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             if not frame:                          # empty frame = meeting-end
                 break
             chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
-            # diarize → ASR (blocking HTTP) → publish runs off the event loop in a worker thread
-            dropped = False
-            for seg in await run_in_threadpool(session.feed, chunk):
-                if not await _safe_send(seg):      # client gone mid-stream
-                    dropped = True
-                    break
-            if dropped:
-                break                              # → fall through to finalize (salvage the recording)
+            # FAST path only: buffer the audio + diarize off the event loop. ASR happens on the consumer
+            # task, so this loop returns to receive_bytes() immediately and the socket never stalls.
+            for span in await run_in_threadpool(session.feed_audio, chunk):
+                _enqueue(span)
     except WebSocketDisconnect as exc:
         # Deliberate cancel (client closed with 4001): abort WITHOUT finalizing so a
         # canceled recording never enters the pipeline — no upload, no webhook, no post-pass.
@@ -395,13 +451,22 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)
             cancelled = True
     if cancelled:
+        await _stop_consumer()
         return
 
-    # ── Finalize — COMMON to a clean stop (empty frame) AND a genuine mid-stream drop
-    #    (1006/1001/send-after-close). Only a deliberate 4001 cancel skips it. Every
-    #    client send here is best-effort; the upload + webhook + post-pass are what matter. ──
-    for seg in await run_in_threadpool(session.finish):
-        await _safe_send(seg)
+    # ── Finalize — COMMON to a clean stop (empty frame) AND a genuine mid-stream drop (1006/1001/
+    #    send-after-close). Only a deliberate 4001 cancel skips it. The authoritative path (upload →
+    #    webhook → DiariZen) does NOT depend on the live ASR, so we drain the live queue only BEST-EFFORT
+    #    for a bounded window (so the preview catches its last spans), then fire the authoritative path
+    #    regardless. This is why Stop is now fast instead of flushing a multi-minute ASR backlog. ──
+    for span in await run_in_threadpool(session.finish_diarize):
+        _enqueue(span)
+    await span_q.put(None)                          # tell the consumer to stop once the queue is drained
+    try:
+        await asyncio.wait_for(asr_task, timeout=_FINALIZE_DRAIN_SEC)
+    except asyncio.TimeoutError:
+        await _stop_consumer()                      # ASR still behind — drop the tail (DiariZen has it)
+
     rec = session.recording()
     if store:
         await _upload_recording(rec, sr, uid)        # store the audio in Conclave first…

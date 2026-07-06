@@ -61,16 +61,52 @@ class InPersonSession:
 
         Synchronous: the WS shell runs this in a threadpool (the ASR call blocks), so diarize → ASR →
         publish happens off the event loop and the publisher's redis client lives on one thread.
+
+        NOTE: this is the COUPLED path (ingest→diarize→ASR in one call). The live WS endpoint no longer
+        uses it — it drives `feed_audio()` + `transcribe_and_publish()` on SEPARATE tasks so a slow ASR
+        can never stall the socket reader (see service.py). `feed()` is retained for the unit tests and
+        any batch/offline caller where blocking is fine.
         """
         if not self._started:
             raise RuntimeError("feed() before start()")
+        return self._handle_spans(self._feed_diarize(chunk))
+
+    def _feed_diarize(self, chunk: np.ndarray) -> list[Segment]:
+        """Ingest one frame — buffer it (lossless) + diarize (streaming, fast) — WITHOUT ASR."""
         block = np.asarray(chunk, dtype=np.float32).ravel()
         self._recording.append(block)
         self._n += block.size
-        return self._handle_spans(self._diarizer.feed(block, self._sr))
+        return list(self._diarizer.feed(block, self._sr))
+
+    # ── decoupled API (the live WS path) ────────────────────────
+    # The reader task calls feed_audio() (fast: buffer + diarize) and never blocks on ASR; a separate
+    # task calls transcribe_and_publish() on the returned spans (slow: ASR). Audio + diarization stay
+    # lossless/in-order; the live transcript is best-effort (DiariZen re-transcribes the full audio).
+
+    def feed_audio(self, chunk: np.ndarray) -> list[Segment]:
+        """Reader path: buffer the frame + diarize it; return finalized spans (NO ASR)."""
+        if not self._started:
+            raise RuntimeError("feed_audio() before start()")
+        return self._feed_diarize(chunk)
+
+    def finish_diarize(self) -> list[Segment]:
+        """Flush the diarizer's trailing spans (NO ASR). Marks the session ended."""
+        if not self._started:
+            return []
+        self._started = False
+        return list(self._diarizer.finish())
+
+    def transcribe_and_publish(self, span: Segment) -> dict | None:
+        """Processor path: ASR one diarized span → shape + publish the segment (the SLOW half).
+        Returns the segment, or None if the span is too short / empty / ASR failed."""
+        seg = self._transcribe_span(span)
+        if seg is None:
+            return None
+        self._publisher.publish_transcription(self._uid, [seg])
+        return seg
 
     def finish(self) -> list[dict]:
-        """Flush the diarizer's trailing spans (transcribe + publish them too)."""
+        """Flush the diarizer's trailing spans (transcribe + publish them too) — COUPLED path (tests)."""
         if not self._started:
             return []
         self._started = False
