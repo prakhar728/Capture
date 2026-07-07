@@ -33,6 +33,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import dataclass
 
 import numpy as np
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -332,6 +333,96 @@ async def _notify_meeting_completed(uid: str, workspace: str, store_audio: bool 
         log.warning("meeting-completed notify for uid=%s failed: %s", uid, exc)
 
 
+# ── In-person reconnect/resume ────────────────────────────────────────────────────────────────────
+# A mid-stream socket drop (1006/1001) does NOT end the meeting. The live session — diart pipeline
+# state + the full audio buffer — is held in `_SESSIONS` keyed by uid; the client reconnects with the
+# SAME uid within the grace window and resumes streaming into the same session, so a flaky transport
+# never truncates a recording. Authoritative finalize (upload → meeting-completed webhook → DiariZen)
+# fires on exactly one of: an explicit Stop (empty frame), or grace-expiry with no reconnect. A 4001
+# cancel discards without finalizing. NOTE: a session is only durable while this process lives — a
+# diart CRASH still orphans held sessions (that's the Conclave-side stuck-LIVE reaper's job, not this).
+_RESUME_GRACE_SEC = float(os.environ.get("CAPTURE_INPERSON_RESUME_GRACE_SEC", "90"))
+
+
+@dataclass
+class _LiveInPerson:
+    session: InPersonSession
+    workspace: str
+    store: bool
+    sr: int
+    gen: int = 0                       # bumped each (re)connect; for logging/debug of resumes
+    detached_at: float | None = None   # time.monotonic() when the socket dropped; None while connected
+    finalizing: bool = False
+
+
+_SESSIONS: dict[str, _LiveInPerson] = {}
+_SESSIONS_LOCK = asyncio.Lock()
+
+
+async def _finalize_inperson(uid: str, live: _LiveInPerson, *, already_flushed: bool) -> None:
+    """Authoritative meeting-end for a held session: (flush diarizer) → upload audio → meeting-completed
+    webhook → DiariZen post-pass. Idempotent per session via `finalizing`; always evicts from _SESSIONS."""
+    async with _SESSIONS_LOCK:
+        if live.finalizing:
+            return
+        live.finalizing = True
+    session = live.session
+    if not already_flushed:
+        try:
+            await run_in_threadpool(session.finish_diarize)
+        except Exception:  # noqa: BLE001 — never let a flush error strand the upload
+            log.exception("finish_diarize failed at grace-finalize [uid=%s]", uid)
+    rec = session.recording()
+    try:
+        if live.store:
+            await _upload_recording(rec, live.sr, uid)
+        await _notify_meeting_completed(uid, live.workspace, live.store)
+        trigger_postpass(rec, live.workspace, live.sr)
+    finally:
+        async with _SESSIONS_LOCK:
+            if _SESSIONS.get(uid) is live:
+                _SESSIONS.pop(uid, None)
+
+
+_REAPER_TICK = float(os.environ.get("CAPTURE_INPERSON_REAPER_TICK_SEC", "1.0"))
+_REAPER_TASK: "asyncio.Task | None" = None
+
+
+def _ensure_reaper() -> None:
+    """Start the background session reaper once, lazily, on the running loop. Decoupling grace-finalize
+    from the request task is what makes it robust: a dropped connection's endpoint task can be cancelled
+    (client vanished / shutdown) before it could finalize, so a standalone reaper owns that job instead."""
+    global _REAPER_TASK
+    loop = asyncio.get_running_loop()
+    if _REAPER_TASK is None or _REAPER_TASK.done() or _REAPER_TASK.get_loop() is not loop:
+        _REAPER_TASK = asyncio.create_task(_session_reaper())
+
+
+async def _reap_expired() -> None:
+    """One reaper pass: finalize every held session whose reconnect grace has expired. Extracted so the
+    grace-finalize is directly testable (the TestClient cancels request-spawned tasks, incl. the reaper)."""
+    now = time.monotonic()
+    due = []
+    async with _SESSIONS_LOCK:
+        for uid, live in list(_SESSIONS.items()):
+            if (live.detached_at is not None and not live.finalizing
+                    and now - live.detached_at >= _RESUME_GRACE_SEC):
+                due.append((uid, live))
+    for uid, live in due:
+        log.info("in-person reaper: reconnect grace expired [uid=%s] — finalizing", uid)
+        try:
+            await _finalize_inperson(uid, live, already_flushed=False)
+        except Exception:  # noqa: BLE001 — one bad session must not kill the reaper
+            log.exception("reaper finalize failed [uid=%s]", uid)
+
+
+async def _session_reaper() -> None:
+    """Runs forever; cheap when idle. Finalizes held sessions past their reconnect grace each tick."""
+    while True:
+        await asyncio.sleep(_REAPER_TICK)
+        await _reap_expired()
+
+
 @app.websocket("/v1/inperson/stream")
 async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", token: str | None = None,
                           store_audio: str = "true"):
@@ -353,20 +444,41 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     # Task #30: store-audio toggle (default ON). When false we never transmit the recording to
     # Conclave (don't even upload) — the transcript is still produced and finalize still fires.
     store = (store_audio or "true").lower() != "false"
-    try:
-        diarizer = build_diarizer()
-    except DiarizerUnavailable:
-        await ws.close(code=1011)
-        return
 
-    sr = config.TARGET_SAMPLE_RATE
-    session = InPersonSession(diarizer=diarizer, asr=NearWhisperTranscriber(),
-                              publisher=RedisPublisher(), uid=uid, workspace=workspace, sample_rate=sr)
-    # Accept FIRST to complete the WS handshake immediately, THEN load the diarizer model — start()
-    # builds the diart pipeline (seconds, blocking), and doing it before accept() stalls the handshake
-    # so the browser times the socket out before we ever accept it.
+    # Accept FIRST to complete the WS handshake immediately (building the diart pipeline before accept()
+    # would stall the handshake and the browser would time the socket out).
     await ws.accept()
-    await run_in_threadpool(session.start)
+
+    # ── Resume-or-create ──────────────────────────────────────────────────────────────────────────
+    # If a prior socket for this uid dropped and its session is still held awaiting reconnect, reuse it
+    # (same diarizer state + audio buffer) so the recording continues seamlessly, and cancel its pending
+    # grace-finalize. Otherwise start a fresh session.
+    _ensure_reaper()   # background grace reaper (idempotent) — finalizes held sessions that never reconnect
+    async with _SESSIONS_LOCK:
+        held = _SESSIONS.get(uid)
+        if held is not None and not held.finalizing:
+            held.gen += 1
+            held.detached_at = None            # we're live again → cancel the pending reaper grace
+            live, resumed = held, True
+        else:
+            live, resumed = None, False
+    if resumed:
+        session, sr, my_gen = live.session, live.sr, live.gen
+        log.info("in-person RESUME [uid=%s] (gen=%d)", uid, my_gen)
+    else:
+        try:
+            diarizer = build_diarizer()
+        except DiarizerUnavailable:
+            await ws.close(code=1011)
+            return
+        sr = config.TARGET_SAMPLE_RATE
+        session = InPersonSession(diarizer=diarizer, asr=NearWhisperTranscriber(),
+                                  publisher=RedisPublisher(), uid=uid, workspace=workspace, sample_rate=sr)
+        await run_in_threadpool(session.start)
+        live = _LiveInPerson(session=session, workspace=workspace, store=store, sr=sr)
+        my_gen = live.gen
+        async with _SESSIONS_LOCK:
+            _SESSIONS[uid] = live
 
     async def _safe_send(payload) -> bool:
         """Best-effort send. A dropped/closed socket must NEVER crash the handler:
@@ -434,10 +546,12 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     asr_task = asyncio.create_task(_asr_consumer())
 
     cancelled = False
+    stopped = False
     try:
         while True:
             frame = await ws.receive_bytes()
-            if not frame:                          # empty frame = meeting-end
+            if not frame:                          # empty frame = explicit meeting-end (Stop)
+                stopped = True
                 break
             chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
             # FAST path only: buffer the audio + diarize off the event loop. ASR happens on the consumer
@@ -445,20 +559,34 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             for span in await run_in_threadpool(session.feed_audio, chunk):
                 _enqueue(span)
     except WebSocketDisconnect as exc:
-        # Deliberate cancel (client closed with 4001): abort WITHOUT finalizing so a
-        # canceled recording never enters the pipeline — no upload, no webhook, no post-pass.
+        # 4001 = deliberate client cancel → discard. Any other close (1006/1001) is a mid-stream DROP.
         if exc.code == CANCEL_CLOSE_CODE:
-            log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)
             cancelled = True
+    finally:
+        # SYNCHRONOUS + cancel-safe. On anything but an explicit Stop, stop this connection's ASR and
+        # record the outcome NOW — this runs even if the endpoint task is being cancelled (client vanished
+        # / shutdown), where the code after this block would never execute. A DROP marks the session
+        # detached (the reaper resumes-or-finalizes it); a 4001 cancel discards it. No await → uninterruptible.
+        if not stopped:
+            asr_task.cancel()
+            if _SESSIONS.get(uid) is live and not live.finalizing:
+                if cancelled:
+                    _SESSIONS.pop(uid, None)
+                else:
+                    live.detached_at = time.monotonic()
+
     if cancelled:
-        await _stop_consumer()
+        log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)
+        return
+    if not stopped:
+        # MID-STREAM DROP: session is now detached in _SESSIONS. A reconnect (same uid) resumes it; if
+        # none arrives, the reaper finalizes it after the grace window. This makes a flaky transport non-fatal.
+        log.info("in-person DROP [uid=%s] — held %.0fs for reconnect (reaper finalizes if none)",
+                 uid, _RESUME_GRACE_SEC)
         return
 
-    # ── Finalize — COMMON to a clean stop (empty frame) AND a genuine mid-stream drop (1006/1001/
-    #    send-after-close). Only a deliberate 4001 cancel skips it. The authoritative path (upload →
-    #    webhook → DiariZen) does NOT depend on the live ASR, so we drain the live queue only BEST-EFFORT
-    #    for a bounded window (so the preview catches its last spans), then fire the authoritative path
-    #    regardless. This is why Stop is now fast instead of flushing a multi-minute ASR backlog. ──
+    # ── EXPLICIT STOP (empty frame): drain the live queue best-effort for a bounded window (so the
+    #    preview catches its last spans), then fire the authoritative finalize regardless. ──
     for span in await run_in_threadpool(session.finish_diarize):
         _enqueue(span)
     await span_q.put(None)                          # tell the consumer to stop once the queue is drained
@@ -466,12 +594,7 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         await asyncio.wait_for(asr_task, timeout=_FINALIZE_DRAIN_SEC)
     except asyncio.TimeoutError:
         await _stop_consumer()                      # ASR still behind — drop the tail (DiariZen has it)
-
-    rec = session.recording()
-    if store:
-        await _upload_recording(rec, sr, uid)        # store the audio in Conclave first…
-    await _notify_meeting_completed(uid, workspace, store)  # …then trigger finalize (DiariZen + VFTE)
-    trigger_postpass(rec, workspace, sr)
+    await _finalize_inperson(uid, live, already_flushed=True)
     await _safe_send({"type": "done", "uid": uid})
     try:
         await ws.close()

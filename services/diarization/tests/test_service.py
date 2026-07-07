@@ -230,3 +230,124 @@ def test_ws_stream_emits_segments_then_transcript(client):
         assert not (_IDENTITY_FIELDS & set(s))
     assert transcript["type"] == "transcript"
     assert [s["local_speaker"] for s in transcript["segments"]] == ["speaker0", "speaker1", "speaker0"]
+
+
+# ── reconnect / resume (feat/ws-reconnect) ──────────────────────────────────────────────────────────
+# A mid-stream DROP (socket closed WITHOUT the empty end-frame, non-4001) does NOT finalize: the session
+# is held in _SESSIONS keyed by uid. Reconnect (same uid) resumes it; grace-expiry finalizes it.
+
+def _wait_until(pred, timeout=3.0, step=0.02):
+    import time as _t
+    end = _t.time() + timeout
+    while _t.time() < end:
+        if pred():
+            return True
+        _t.sleep(step)
+    return pred()
+
+
+@pytest.fixture(autouse=True)
+def _clear_inperson_sessions():
+    """Keep the module-level session registry from leaking across tests."""
+    yield
+    service._SESSIONS.clear()
+
+
+def _inperson_fakes(monkeypatch):
+    from diarization.publisher import InMemoryPublisher
+    monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
+        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+    monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
+    calls = {"upload": 0, "notify": 0, "postpass": 0, "rec_len": 0}
+
+    async def _fake_upload(audio, sr, uid):
+        calls["upload"] += 1
+        calls["rec_len"] = int(np.asarray(audio).shape[0])
+
+    async def _fake_notify(uid, workspace, store_audio=True):
+        calls["notify"] += 1
+
+    monkeypatch.setattr(service, "_upload_recording", _fake_upload)
+    monkeypatch.setattr(service, "_notify_meeting_completed", _fake_notify)
+    monkeypatch.setattr(service, "trigger_postpass",
+                        lambda *a, **k: calls.__setitem__("postpass", calls["postpass"] + 1))
+    return calls
+
+
+def _held(uid):
+    live = service._SESSIONS.get(uid)
+    return live is not None and live.detached_at is not None and not live.finalizing
+
+
+def test_inperson_drop_holds_session_and_does_not_finalize(client, monkeypatch):
+    monkeypatch.setattr(service, "_RESUME_GRACE_SEC", 30.0)   # long → grace won't fire during the test
+    calls = _inperson_fakes(monkeypatch)
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    with client.websocket_connect(f"/v1/inperson/stream?uid=mHold&workspace=ws1&token={TOKEN}") as ws:
+        for _ in range(3):
+            ws.send_bytes(frame)
+        # exit WITHOUT the empty end-frame → this is a DROP, not a Stop
+    assert _wait_until(lambda: _held("mHold")), "a drop must HOLD the session (grace armed), not finalize"
+    assert calls["upload"] == 0 and calls["notify"] == 0 and calls["postpass"] == 0
+
+
+def test_inperson_reconnect_resumes_same_recording(client, monkeypatch):
+    monkeypatch.setattr(service, "_RESUME_GRACE_SEC", 30.0)
+    calls = _inperson_fakes(monkeypatch)
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    # connection 1 → 4 frames (2s), then DROP
+    with client.websocket_connect(f"/v1/inperson/stream?uid=mR&workspace=ws1&token={TOKEN}") as ws:
+        for _ in range(4):
+            ws.send_bytes(frame)
+    assert _wait_until(lambda: _held("mR")), "session must be held after the drop"
+    # connection 2 (RESUME) → 4 more frames (2s), then STOP
+    with client.websocket_connect(f"/v1/inperson/stream?uid=mR&workspace=ws1&token={TOKEN}") as ws:
+        for _ in range(4):
+            ws.send_bytes(frame)
+        ws.send_bytes(b"")
+        while ws.receive_json().get("type") != "done":
+            pass
+    assert calls["upload"] == 1 and calls["notify"] == 1, "exactly ONE finalize, on the Stop"
+    # 8 frames × 0.5s = 4s; resume kept connection 1's audio (else only conn-2's 2s would remain)
+    assert calls["rec_len"] >= int(7 * 0.5 * SR), "resumed recording must span BOTH connections"
+    assert "mR" not in service._SESSIONS, "finalized session must be evicted"
+
+
+def _make_detached(uid, dropped_ago_sec, monkeypatch):
+    """Put a held-and-detached in-person session into _SESSIONS, dropped `dropped_ago_sec` ago."""
+    import time as _t
+    from diarization.mock import MockDiarizer
+    from diarization.base import Segment
+    from diarization.publisher import InMemoryPublisher
+    sess = service.InPersonSession(diarizer=MockDiarizer([Segment(0.0, 1.0, "s0")]),
+                                   asr=type("A", (), {"transcribe": lambda s, a, sr: "hi"})(),
+                                   publisher=InMemoryPublisher(), uid=uid, workspace="ws1", sample_rate=SR)
+    sess.start()
+    sess.feed_audio(np.zeros(SR, dtype=np.float32))    # 1s buffered so the recording is non-empty
+    live = service._LiveInPerson(session=sess, workspace="ws1", store=True, sr=SR)
+    live.detached_at = _t.monotonic() - dropped_ago_sec
+    service._SESSIONS[uid] = live
+    return live
+
+
+def test_reaper_finalizes_expired_detached_session(monkeypatch):
+    """The reaper pass uploads + notifies + post-passes a held session whose reconnect grace expired,
+    then evicts it. (Runs _reap_expired directly — the TestClient kills the background reaper task.)"""
+    import asyncio as _aio
+    monkeypatch.setattr(service, "_RESUME_GRACE_SEC", 30.0)
+    calls = _inperson_fakes(monkeypatch)
+    _make_detached("mReap", dropped_ago_sec=31.0, monkeypatch=monkeypatch)   # past grace → due
+    _aio.run(service._reap_expired())
+    assert calls["upload"] == 1 and calls["notify"] == 1 and calls["postpass"] == 1
+    assert "mReap" not in service._SESSIONS, "reaped session must be evicted"
+
+
+def test_reaper_leaves_within_grace_session_for_reconnect(monkeypatch):
+    """A session dropped WITHIN its grace window is left held so a reconnect can still resume it."""
+    import asyncio as _aio
+    monkeypatch.setattr(service, "_RESUME_GRACE_SEC", 60.0)
+    calls = _inperson_fakes(monkeypatch)
+    _make_detached("mFresh", dropped_ago_sec=1.0, monkeypatch=monkeypatch)   # within grace → not due
+    _aio.run(service._reap_expired())
+    assert calls["upload"] == 0 and calls["notify"] == 0, "a session within grace must NOT be finalized"
+    assert "mFresh" in service._SESSIONS
