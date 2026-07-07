@@ -545,6 +545,35 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
 
     asr_task = asyncio.create_task(_asr_consumer())
 
+    # #29b — DIARIZE is decoupled off the reader too (not just ASR). The reader only buffers the recording
+    # + queues each frame here; THIS consumer runs diart. At RTF>1 it falls behind (audio_q grows) but the
+    # READER never does, so the socket is always drained at realtime → the Phala gateway can't kill it and
+    # the reconnect storm can't start. audio_q is UNBOUNDED so the streaming diarizer always sees
+    # contiguous audio (dropping frames would corrupt its speaker state).
+    audio_q: asyncio.Queue = asyncio.Queue()
+
+    async def _diarize_consumer() -> None:
+        """Drain buffered audio → diarize (off the reader) → hand spans to the ASR consumer.
+        `None` = stop sentinel enqueued at finalize."""
+        while True:
+            chunk = await audio_q.get()
+            try:
+                if chunk is None:
+                    return
+                for span in await run_in_threadpool(session.diarize_only, chunk):
+                    _enqueue(span)
+            finally:
+                audio_q.task_done()
+
+    async def _stop_diarize() -> None:
+        diarize_task.cancel()
+        try:
+            await diarize_task
+        except asyncio.CancelledError:
+            pass
+
+    diarize_task = asyncio.create_task(_diarize_consumer())
+
     cancelled = False
     stopped = False
     try:
@@ -554,10 +583,11 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
                 stopped = True
                 break
             chunk = np.frombuffer(frame, dtype="<i2").astype(np.float32) / 32768.0
-            # FAST path only: buffer the audio + diarize off the event loop. ASR happens on the consumer
-            # task, so this loop returns to receive_bytes() immediately and the socket never stalls.
-            for span in await run_in_threadpool(session.feed_audio, chunk):
-                _enqueue(span)
+            # FAST path ONLY: buffer the recording (O(1)) + hand the frame to the diarize consumer.
+            # Neither diarize NOR ASR runs on this loop now, so it returns to receive_bytes() immediately
+            # and the socket is drained at realtime no matter how slow diarize is (#29b).
+            session.append_recording(chunk)
+            audio_q.put_nowait(chunk)
     except WebSocketDisconnect as exc:
         # 4001 = deliberate client cancel → discard. Any other close (1006/1001) is a mid-stream DROP.
         if exc.code == CANCEL_CLOSE_CODE:
@@ -569,6 +599,7 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         # detached (the reaper resumes-or-finalizes it); a 4001 cancel discards it. No await → uninterruptible.
         if not stopped:
             asr_task.cancel()
+            diarize_task.cancel()
             if _SESSIONS.get(uid) is live and not live.finalizing:
                 if cancelled:
                     _SESSIONS.pop(uid, None)
@@ -585,11 +616,18 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
                  uid, _RESUME_GRACE_SEC)
         return
 
-    # ── EXPLICIT STOP (empty frame): drain the live queue best-effort for a bounded window (so the
-    #    preview catches its last spans), then fire the authoritative finalize regardless. ──
+    # ── EXPLICIT STOP (empty frame): drain the DIARIZE backlog, then the ASR backlog, each best-effort
+    #    for a bounded window. The recording is already complete (append_recording buffered it at
+    #    realtime), so we never make Stop wait minutes on a behind live pipeline — DiariZen re-diarizes
+    #    the full audio authoritatively. Then fire the authoritative finalize. ──
+    await audio_q.put(None)                          # no more audio → let the diarize consumer drain
+    try:
+        await asyncio.wait_for(diarize_task, timeout=_FINALIZE_DRAIN_SEC)
+    except asyncio.TimeoutError:
+        await _stop_diarize()                        # diarize still behind — DiariZen has the full audio
     for span in await run_in_threadpool(session.finish_diarize):
         _enqueue(span)
-    await span_q.put(None)                          # tell the consumer to stop once the queue is drained
+    await span_q.put(None)                           # tell the ASR consumer to stop once the queue drains
     try:
         await asyncio.wait_for(asr_task, timeout=_FINALIZE_DRAIN_SEC)
     except asyncio.TimeoutError:

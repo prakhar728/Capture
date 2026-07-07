@@ -176,3 +176,31 @@ def test_feed_audio_before_start_raises():
     s = _session(MockDiarizer([]), _FakeASR(), InMemoryPublisher())
     with pytest.raises(RuntimeError):
         s.feed_audio(_ramp(1.0, 0.1))
+
+
+# ── #29b: diarize decoupled from buffering (reader buffers, consumer diarizes) ──
+
+def test_append_recording_buffers_without_diarizing():
+    """The reader path buffers the recording but does NOT diarize/ASR — that's the consumer's job."""
+    d = MockDiarizer([Segment(0.0, 1.0, "s0")])
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    s.append_recording(_ramp(1.0, 0.3))
+    assert s.recording().shape[0] == SR        # recording grew…
+    assert asr.calls == [] and pub.published == []   # …but no diarize/ASR/publish happened here
+
+
+def test_diarize_only_diarizes_without_buffering():
+    """The consumer path diarizes but does NOT re-buffer the recording (the reader already did) —
+    so a slow/cancelled diarize consumer can never lose recording audio."""
+    d = MockDiarizer([Segment(0.0, 1.0, "s0"), Segment(1.0, 2.0, "s1")])
+    asr, pub = _FakeASR(), InMemoryPublisher()
+    s = _session(d, asr, pub)
+    s.start()
+    s.append_recording(_ramp(2.0, 0.3))        # reader buffered 2s
+    before = s.recording().shape[0]
+    spans = s.diarize_only(_ramp(2.0, 0.3))    # consumer diarizes the same 2s
+    assert [sp.local_speaker for sp in spans] == ["s0", "s1"]   # diarizer produced spans
+    assert asr.calls == [] and pub.published == []              # still no ASR here (that's transcribe_and_publish)
+    assert s.recording().shape[0] == before    # diarize_only did NOT grow the recording

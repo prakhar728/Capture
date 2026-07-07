@@ -89,6 +89,26 @@ class InPersonSession:
             raise RuntimeError("feed_audio() before start()")
         return self._feed_diarize(chunk)
 
+    # ── diarize-decoupled API (#29b) ────────────────────────────
+    # feed_audio() bundles buffer+diarize, so at RTF>1 the reader that calls it stalls the socket.
+    # Split it: the WS reader calls append_recording() (instant, always-realtime → socket never clogs),
+    # a SEPARATE diarize consumer calls diarize_only(). The recording buffer is thus filled by the reader,
+    # so a slow/cancelled diarize consumer can never lose recording audio (DiariZen re-diarizes it anyway).
+
+    def append_recording(self, chunk: np.ndarray) -> None:
+        """Reader path: buffer one frame into the recording (lossless) — NO diarize, NO ASR. O(1)."""
+        block = np.asarray(chunk, dtype=np.float32).ravel()
+        self._recording.append(block)
+        self._n += block.size
+
+    def diarize_only(self, chunk: np.ndarray) -> list[Segment]:
+        """Diarize-consumer path: diarize one frame (streaming) → finalized spans. Does NOT buffer the
+        recording (append_recording already did) — decouples diarize wall-time from the socket reader."""
+        if not self._started:
+            raise RuntimeError("diarize_only() before start()")
+        block = np.asarray(chunk, dtype=np.float32).ravel()
+        return list(self._diarizer.feed(block, self._sr))
+
     def finish_diarize(self) -> list[Segment]:
         """Flush the diarizer's trailing spans (NO ASR). Marks the session ended."""
         if not self._started:
