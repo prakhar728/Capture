@@ -84,6 +84,13 @@ class DiartDiarizer(StreamingDiarizer):
             os.environ.setdefault("HF_HUB_OFFLINE", "1")
             os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         import torch
+        # #29a: CPU diarization is thread-bound. Pin torch's intra-op threads to the OMP budget
+        # (compose sets OMP_NUM_THREADS=4 = the CVM's 4 vCPUs); torch's default can otherwise
+        # under-use the box. This roughly halves diarize wall-time vs the prior 2-thread cap.
+        try:
+            torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4")))
+        except Exception:  # noqa: BLE001 — thread tuning must never block model load
+            pass
         from diart import SpeakerDiarization, SpeakerDiarizationConfig
         from diart import models as dm
 
