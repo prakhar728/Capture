@@ -77,7 +77,11 @@ POSTPASS_TOKEN = os.environ.get("CAPTURE_POSTPASS_TOKEN", "")
 # --- in-person ASR (P3): NEAR Whisper, the same endpoint Conclave's _transcribe used ---
 TRANSCRIPTION_SERVICE_URL = os.environ.get("CAPTURE_TRANSCRIPTION_SERVICE_URL", "")
 TRANSCRIPTION_SERVICE_TOKEN = os.environ.get("CAPTURE_TRANSCRIPTION_SERVICE_TOKEN", "")
-TRANSCRIPTION_MODEL = os.environ.get("CAPTURE_TRANSCRIPTION_MODEL", "whisper-1")
+TRANSCRIPTION_MODEL = os.environ.get("CAPTURE_TRANSCRIPTION_MODEL", "openai/whisper-large-v3")
+# #36: force the decode language (default English). near.ai Whisper auto-detects per span otherwise,
+# which mis-detects + garbles short/accented English spans. Set "" to restore auto-detect.
+# NOTE: "whisper-1" 404s on near.ai — only openai/whisper-large-v3 works there (hence the default above).
+TRANSCRIPTION_LANGUAGE = os.environ.get("CAPTURE_TRANSCRIPTION_LANGUAGE", "en")
 
 # --- in-person publish (P2): Redis stream Conclave's consumer reads (same as the online path) ---
 REDIS_URL = os.environ.get("CAPTURE_REDIS_URL", os.environ.get("REDIS_URL", "redis://localhost:6379/0"))

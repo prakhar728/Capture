@@ -48,10 +48,12 @@ class NearWhisperTranscriber:
     """
 
     def __init__(self, url: str | None = None, token: str | None = None, model: str | None = None,
-                 timeout: float = 120.0):
+                 timeout: float = 120.0, language: str | None = None):
         self._url = (url or config.TRANSCRIPTION_SERVICE_URL).rstrip("/")
         self._token = token if token is not None else config.TRANSCRIPTION_SERVICE_TOKEN
         self._model = model or config.TRANSCRIPTION_MODEL
+        # #36: force the decode language (default "en"); "" → auto-detect (the pre-#36 behavior).
+        self._language = language if language is not None else config.TRANSCRIPTION_LANGUAGE
         self._timeout = timeout
 
     def transcribe(self, audio: np.ndarray, sample_rate: int) -> str:
@@ -67,6 +69,12 @@ class NearWhisperTranscriber:
         endpoint = base if base.endswith("/v1/audio/transcriptions") else f"{base}/v1/audio/transcriptions"
         headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
         wav = _wav_bytes(audio, sample_rate)
+        # #36: force English (or the configured language) + temperature=0 for deterministic decoding.
+        # near.ai honors both; pinning the language stops per-span auto-detect from mis-detecting +
+        # garbling short/accented English. Empty language → omit the field (restores auto-detect).
+        data: dict[str, str] = {"model": self._model, "response_format": "verbose_json", "temperature": "0"}
+        if self._language:
+            data["language"] = self._language
         # Retry transient transport errors (TLS EOF / connect resets) — a single flaky ASR
         # call must not bubble up and tear down the live capture WS. Each attempt uses a
         # fresh client/connection.
@@ -78,7 +86,7 @@ class NearWhisperTranscriber:
                         endpoint,
                         headers=headers,
                         files={"file": ("span.wav", wav, "audio/wav")},
-                        data={"model": self._model, "response_format": "verbose_json"},
+                        data=data,
                     )
                     resp.raise_for_status()
                     payload = resp.json()
