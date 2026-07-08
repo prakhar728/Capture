@@ -17,6 +17,7 @@ Conclave at meeting-end.
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable
 
 import numpy as np
@@ -24,6 +25,7 @@ import numpy as np
 log = logging.getLogger("capture-diarization.inperson")
 
 from diarization import config
+from diarization import metrics
 from diarization.asr import Transcriber
 from diarization.base import Segment
 from diarization.publisher import Publisher
@@ -156,8 +158,11 @@ class InPersonSession:
         if audio.size == 0:
             return None
         try:
+            _t0 = time.monotonic()
             text = self._asr.transcribe(audio, self._sr).strip()
+            metrics.note_asr_latency((time.monotonic() - _t0) * 1000.0)
         except Exception as exc:  # noqa: BLE001 — a failed ASR span must NOT tear down the live session
+            metrics.incr("asr_failures")
             log.warning("inperson: ASR failed for span %.2f-%.2f (%s) — skipping span",
                         span.start, span.end, exc)
             return None

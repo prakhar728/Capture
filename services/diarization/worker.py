@@ -39,15 +39,40 @@ def fetch_audio(audio_ref: str) -> bytes:
     return resp.content
 
 
-def post_result(callback_url: str, job_id: str, segments: list[dict], authoritative: bool) -> None:
+def post_result(callback_url: str, job_id: str, segments: list[dict], authoritative: bool,
+                elapsed: float | None = None) -> None:
     """POST the diarization result back to Conclave's /api/diarize/result callback."""
     import httpx
 
     headers = {"Authorization": f"Bearer {config.RESULT_CALLBACK_TOKEN}"} if config.RESULT_CALLBACK_TOKEN else {}
-    resp = httpx.post(callback_url, headers=headers,
-                      json={"job_id": job_id, "segments": segments, "authoritative": authoritative},
-                      timeout=60.0)
+    body = {"job_id": job_id, "segments": segments, "authoritative": authoritative}
+    if elapsed is not None:
+        body["elapsed"] = elapsed  # operator cockpit: per-clip diarization time
+    resp = httpx.post(callback_url, headers=headers, json=body, timeout=60.0)
     resp.raise_for_status()
+
+
+def _gpu_sample() -> dict | None:
+    """Best-effort GPU telemetry via nvidia-smi (operator cockpit). None if unavailable."""
+    import shutil
+    import subprocess
+
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.run(
+            ["nvidia-smi",
+             "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=3,
+        ).stdout.strip().splitlines()
+        if not out:
+            return None
+        util, used, total, temp = (x.strip() for x in out[0].split(","))
+        return {"util_pct": float(util), "vram_used_mb": float(used),
+                "vram_total_mb": float(total), "temp_c": float(temp)}
+    except Exception:  # noqa: BLE001 — telemetry must never break a heartbeat
+        return None
 
 
 # ── one job ─────────────────────────────────────────────────────────────────
@@ -154,12 +179,16 @@ def http_claim(base_url: str, *, consumer: str) -> dict | None:
     return resp.json()
 
 
-def http_heartbeat(base_url: str, job_id: str) -> None:
-    """Extend a claimed job's lease (best-effort — a missed beat just risks an earlier reclaim)."""
+def http_heartbeat(base_url: str, job_id: str, gpu: dict | None = None) -> None:
+    """Extend a claimed job's lease (best-effort — a missed beat just risks an earlier reclaim).
+
+    Piggybacks a GPU sample (util/VRAM/temp) for the operator cockpit when available; the
+    Conclave heartbeat endpoint accepts it optionally (legacy empty-body beats still work)."""
     import httpx
 
     headers = {"Authorization": f"Bearer {config.DIARIZE_CLAIM_TOKEN}"} if config.DIARIZE_CLAIM_TOKEN else {}
     httpx.post(f"{base_url.rstrip('/')}/{job_id}/heartbeat", headers=headers,
+               json={"gpu": gpu} if gpu else None,
                timeout=config.DIARIZE_CLAIM_TIMEOUT)
 
 
@@ -188,7 +217,7 @@ def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_aud
     def _beat() -> None:
         while not stop.wait(config.DIARIZE_HEARTBEAT_SEC):
             try:
-                heartbeat(base_url, job_id)
+                heartbeat(base_url, job_id, _gpu_sample())
             except Exception:  # noqa: BLE001 — a dropped beat is non-fatal (worst case: early reclaim)
                 log.debug("worker(http): heartbeat failed for %s", job_id)
 
@@ -201,7 +230,7 @@ def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_aud
         diar = diarizer or build_diarizer()
         transcript = run_diarize(audio, workspace, diarizer=diar)
         segments = transcript.get("segments", [])
-        post(callback_url, job_id, segments, authoritative)   # server xacks the stream entry here
+        post(callback_url, job_id, segments, authoritative, time.monotonic() - t0)   # server xacks; elapsed=per-clip diarize time
         log.info("worker(http): job %s done (%d segs, %.1fs)", job_id, len(segments),
                  time.monotonic() - t0)
         return "done"
