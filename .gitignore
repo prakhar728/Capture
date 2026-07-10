@@ -21,3 +21,6 @@ browser-data/
 
 # OS
 .DS_Store
+
+# local diart runtime env (holds secrets — never commit)
+.env.diart
