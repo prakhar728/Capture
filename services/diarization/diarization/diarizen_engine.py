@@ -35,7 +35,7 @@ import numpy as np
 from diarization import config
 from .base import Segment, StreamingDiarizer
 
-DIARIZEN_MODEL = "BUT-FIT/diarizen-wavlm-large-s80-md"
+DIARIZEN_MODEL = config.DIARIZEN_MODEL
 
 _UNSET = object()  # "embedder not provided" sentinel — distinct from an explicit None (= disabled)
 

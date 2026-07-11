@@ -75,6 +75,7 @@ DIARIZE_AUTOCHUNK_SEC = float(os.environ.get("CAPTURE_DIARIZE_AUTOCHUNK_SEC", "9
 DIARIZE_LINK_THRESH = float(os.environ.get("CAPTURE_DIARIZE_LINK_THRESH", str(MATCH_ACCEPT)))  # cross-window stitch floor
 DIARIZEN_DEVICE = os.environ.get("CAPTURE_DIARIZEN_DEVICE", "auto")                      # auto | cpu | cuda
 DIARIZEN_BATCH = int(os.environ.get("CAPTURE_DIARIZEN_BATCH", "1"))                      # per-stream VRAM lever (1 ≈ 0.67 GB)
+DIARIZEN_MODEL = os.environ.get("CAPTURE_DIARIZEN_MODEL", "BUT-FIT/diarizen-wavlm-large-s80-md")  # Track A's swap seam
 
 # --- meeting-end handoff (live deployment → authoritative post deployment) ---
 POSTPASS_URL = os.environ.get("CAPTURE_POSTPASS_URL", "")        # where the live box POSTs the recording
