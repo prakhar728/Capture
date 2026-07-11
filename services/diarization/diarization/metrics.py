@@ -40,6 +40,18 @@ _discrete: list[dict] = []  # one-off samples/events already in wire shape
 _flusher: "asyncio.Task | None" = None
 _client = None
 
+# Per-experiment tagging (Track 0 policy layer): stamped onto emitted samples' `dims` so a metric
+# curve is attributable to its policy/run cell. Populated once per session from the sourced policy env.
+_ctx: dict = {}
+
+
+def set_context(policy: str | None = None, run: str | None = None) -> None:
+    """Set the policy/run tags stamped onto every emitted sample lacking its own dims."""
+    if policy:
+        _ctx["policy"] = policy
+    if run:
+        _ctx["run"] = run
+
 
 def enabled() -> bool:
     return bool(config.REDIS_URL)
@@ -142,6 +154,12 @@ def _drain_window() -> list[dict]:
         msgs.append({"kind": "sample", "source": "asr", "metric": "latency_p95_ms", "value": _pctl(asr, 95)})
     for name, n in counters.items():
         msgs.append({"kind": "sample", "source": "diart", "metric": name, "value": float(n)})
+    # Track 0: stamp the per-policy/run context onto every sample that lacks its own dims (so a sweep
+    # cell's curve is attributable). An already-tagged sample keeps its own dims (no cross-run leakage).
+    if _ctx:
+        for m in msgs:
+            if m.get("kind") == "sample" and not m.get("dims"):
+                m["dims"] = dict(_ctx)
     return msgs
 
 

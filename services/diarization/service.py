@@ -462,6 +462,7 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     # grace-finalize. Otherwise start a fresh session.
     _ensure_reaper()   # background grace reaper (idempotent) — finalizes held sessions that never reconnect
     metrics.ensure_flusher()  # operator cockpit: periodic metrics flush (idempotent, no-op without Redis)
+    metrics.set_context(os.environ.get("CAPTURE_POLICY"), os.environ.get("CAPTURE_RUN_ID"))  # Track 0: tag samples by policy/run
     async with _SESSIONS_LOCK:
         held = _SESSIONS.get(uid)
         if held is not None and not held.finalizing:
