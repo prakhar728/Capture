@@ -64,3 +64,18 @@ def test_diarizen_model_knob():
         "DIARIZEN_MODEL", {"CAPTURE_DIARIZEN_MODEL": "/models/ours.pt"}
     )
     assert resolved == "/models/ours.pt"
+
+
+def test_run_policy_sets_env():
+    """run_policy.sh sources the named policy file and exports CAPTURE_RUN_ID before exec."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # services/diarization
+    script = os.path.join(here, "run_policy.sh")
+    proc = subprocess.run(
+        ["bash", script, "env"],
+        cwd=here,
+        env={**os.environ, "CAPTURE_POLICY": "test-diart-step1"},
+        capture_output=True, text=True, check=True,
+    )
+    out = proc.stdout
+    assert "CAPTURE_DIART_STEP=1.0" in out
+    assert "CAPTURE_RUN_ID=test-diart-step1" in out
