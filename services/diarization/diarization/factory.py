@@ -20,7 +20,11 @@ def build_diarizer():
         if engine == "diart":
             from diarization.diart_engine import DiartDiarizer
 
-            return DiartDiarizer(offline=True)
+            return DiartDiarizer(
+                offline=True,
+                step=config.DIART_STEP, latency=config.DIART_LATENCY,
+                segmentation=config.DIART_SEGMENTATION, embedding=config.DIART_EMBEDDING,
+            )
         if engine == "diarizen":
             from diarization.diarizen_engine import DiariZenDiarizer
 

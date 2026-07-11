@@ -57,6 +57,12 @@ SCORE_BETA = float(os.environ.get("CAPTURE_SCORE_BETA", "-7.67"))
 # Each engine pins an incompatible torch, so each lives in its OWN venv; the import stays lazy.
 DIARIZATION_ENGINE = os.environ.get("CAPTURE_DIARIZER", "diart")  # diart | diarizen | remote
 
+# --- diart live tuning knobs (Track 0 policy surface; swept by Track C) ---
+DIART_STEP = float(os.environ.get("CAPTURE_DIART_STEP", "0.5"))       # diart sliding-window hop
+DIART_LATENCY = float(os.environ.get("CAPTURE_DIART_LATENCY", "0.5")) # must satisfy step<=latency<=5.0
+DIART_SEGMENTATION = os.environ.get("CAPTURE_DIART_SEGMENTATION", "pyannote/segmentation-3.0")
+DIART_EMBEDDING = os.environ.get("CAPTURE_DIART_EMBEDDING", "pyannote/wespeaker-voxceleb-resnet34-LM")
+
 # --- remote engine (the live→post handoff target, or a torch-free caller) ---
 DIARIZER_REMOTE_URL = os.environ.get("CAPTURE_DIARIZER_URL", "")
 DIARIZER_REMOTE_TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
