@@ -19,6 +19,12 @@ Sweep the `step` lever (bigger step = fewer/larger forward passes = lower RTF, b
 transcript lags by ~step seconds):
     ... python /tmp/bench_rtf.py 60 1.0
     ... python /tmp/bench_rtf.py 60 2.0
+
+H1-vs-H2 diagnostic: the RESULT block now also reports the per-step-ms TREND over the run —
+mean ms per decile + a linear-fit slope (ms per 60 s of audio). A rising slope = H2 (diart state
+grows over the meeting); a flat slope = H1 (per-step cost is constant; any lag is pure audio_q
+compounding). Dump the raw per-step series with `--csv`:
+    python bench_rtf.py 60 0.5 --csv /tmp/bench.csv     # writes step_index,elapsed_sec,ms rows
 """
 from __future__ import annotations
 
@@ -41,6 +47,31 @@ except ModuleNotFoundError:
 SR = 16_000
 
 
+def trend(per_ms, step: float) -> dict:
+    """Pure H1-vs-H2 trend math over the per-step diarize-ms series (no diart needed → unit-testable).
+
+    Splits `per_ms` into 10 index-ordered deciles (mean ms each) and linear-fits ms-vs-step-index,
+    reporting the slope both per-step and normalized to **ms per 60 s of audio** (a step is `step`
+    seconds of audio, so 60 s = 60/step steps). A positive slope = per-step cost RISES over the run
+    (H2: diart state growth); ~0 = flat (H1: pure audio_q compounding).
+
+    Returns {"n", "deciles": [mean_ms,...], "slope_ms_per_step", "slope_ms_per_60s"}. Degenerate
+    inputs (<2 points) yield a 0.0 slope rather than raising.
+    """
+    arr = np.asarray(per_ms, dtype=float)
+    n = int(arr.size)
+    if n == 0:
+        return {"n": 0, "deciles": [], "slope_ms_per_step": 0.0, "slope_ms_per_60s": 0.0}
+    deciles = [float(b.mean()) for b in np.array_split(arr, min(10, n)) if b.size]
+    if n < 2:
+        return {"n": n, "deciles": deciles, "slope_ms_per_step": 0.0, "slope_ms_per_60s": 0.0}
+    idx = np.arange(n, dtype=float)
+    slope_per_step = float(np.polyfit(idx, arr, 1)[0])
+    slope_per_60s = slope_per_step * (60.0 / step) if step > 0 else slope_per_step
+    return {"n": n, "deciles": deciles,
+            "slope_ms_per_step": slope_per_step, "slope_ms_per_60s": slope_per_60s}
+
+
 def _speechish(seconds: float) -> np.ndarray:
     """Amplitude-modulated noise with ~5 s speaker turns — enough structure that segmentation +
     embedding do real work (pure silence under-counts). Seeded so runs are comparable."""
@@ -54,8 +85,14 @@ def _speechish(seconds: float) -> np.ndarray:
 
 
 def main() -> None:
-    seconds = float(sys.argv[1]) if len(sys.argv) > 1 else 60.0
-    step = float(sys.argv[2]) if len(sys.argv) > 2 else 0.5
+    argv = list(sys.argv[1:])
+    csv_path = None
+    if "--csv" in argv:
+        i = argv.index("--csv")
+        csv_path = argv[i + 1] if i + 1 < len(argv) else None
+        del argv[i:i + 2]
+    seconds = float(argv[0]) if len(argv) > 0 else 60.0
+    step = float(argv[1]) if len(argv) > 1 else 0.5
 
     try:
         import torch
@@ -96,6 +133,23 @@ def main() -> None:
           f"p95={np.percentile(per_ms,95):.0f}  max={per_ms.max():.0f}")
     print(f"  budget/step     : {step*1000:.0f} ms  (each step must finish under this for RTF<1)")
     print("============================")
+
+    # H1-vs-H2 trend: does per-step ms RISE over the run (H2) or stay flat (H1)?
+    tr = trend(per_ms, step)
+    print("\n---------- TREND (H1 flat vs H2 rising) ----------")
+    dec = "  ".join(f"{m:.0f}" for m in tr["deciles"])
+    print(f"  mean ms / decile: {dec}")
+    print(f"  slope           : {tr['slope_ms_per_step']:.3f} ms/step  "
+          f"({tr['slope_ms_per_60s']:.1f} ms per 60 s of audio)")
+    print(f"  verdict         : {'H2 (rising — diart state growth)' if tr['slope_ms_per_60s'] > 1.0 else 'H1 (flat — pure audio_q compounding)'}")
+    print("--------------------------------------------------")
+
+    if csv_path:
+        with open(csv_path, "w") as fh:
+            fh.write("step_index,elapsed_sec,ms\n")
+            for i, ms in enumerate(per_ms):
+                fh.write(f"{i},{(i + 1) * step:.3f},{ms:.3f}\n")
+        print(f"[bench] wrote per-step CSV → {csv_path}", flush=True)
 
 
 if __name__ == "__main__":
