@@ -17,6 +17,7 @@ Conclave at meeting-end.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Iterable
 
@@ -38,7 +39,7 @@ class InPersonSession:
     """Drives one in-person meeting: diarize → per-span ASR → publish; buffers the recording."""
 
     def __init__(self, *, diarizer, asr: Transcriber, publisher: Publisher, uid: str, workspace: str,
-                 sample_rate: int | None = None, clock=None):
+                 sample_rate: int | None = None, clock=None, recording_dir: str | None = None):
         self._diarizer = diarizer
         self._asr = asr
         self._publisher = publisher
@@ -46,17 +47,64 @@ class InPersonSession:
         self._workspace = workspace
         self._sr = sample_rate or config.TARGET_SAMPLE_RATE
         self._clock = clock                      # optional () -> ISO8601 for absolute_* stamps
-        self._recording: list[np.ndarray] = []
-        self._n = 0
+        # Recording is streamed to an EPHEMERAL int16-PCM file on encrypted disk (not held in RAM).
+        self._rec_dir = recording_dir or config.RECORDING_DIR
+        self._rec_path = os.path.join(self._rec_dir, f"{uid}.pcm")
+        self._rec_fh = None                      # write handle, opened at start()
+        self._n = 0                              # samples written (for _slice bounds)
         self._started = False
 
     # ── lifecycle ───────────────────────────────────────────────
 
     def start(self) -> None:
         self._diarizer.start(self._workspace)
-        self._recording = []
+        os.makedirs(self._rec_dir, exist_ok=True)
+        self._rec_fh = open(self._rec_path, "wb")   # fresh recording (truncate any stale file for this uid)
         self._n = 0
         self._started = True
+
+    # ── disk-backed recording buffer (int16 PCM on encrypted disk) ──
+
+    def _write_block(self, block: np.ndarray) -> None:
+        """Append one float32 frame to the on-disk recording as int16 PCM (buffered write, O(1) — NO
+        per-frame fsync, so the reader fast-path never blocks on disk). Round-trips losslessly for
+        int16-derived audio (the real WS input); arbitrary floats quantize to int16."""
+        if self._rec_fh is None:
+            return
+        pcm = np.clip(np.round(block * 32768.0), -32768, 32767).astype("<i2")
+        self._rec_fh.write(pcm.tobytes())
+        self._n += block.size
+
+    def _read_pcm(self, byte_off: int, byte_len: int | None) -> np.ndarray:
+        """Read a byte range of the recording back as float32 (flushing pending writes first). Used by
+        recording() (whole file) and _slice() (one span's range). Missing/empty → zeros."""
+        if self._rec_fh is not None:
+            self._rec_fh.flush()
+        try:
+            with open(self._rec_path, "rb") as fh:
+                if byte_off:
+                    fh.seek(byte_off)
+                raw = fh.read() if byte_len is None else fh.read(byte_len)
+        except OSError:
+            return np.zeros(0, np.float32)
+        return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+    def close_recording(self) -> None:
+        """Close the write handle (keeps the file — for a final read/upload)."""
+        if self._rec_fh is not None:
+            try:
+                self._rec_fh.close()
+            finally:
+                self._rec_fh = None
+
+    def cleanup_recording(self) -> None:
+        """Close + DELETE the ephemeral recording file (call after the post-pass handoff, regardless of the
+        user's save choice — the persistent consented copy is the separate #30 path)."""
+        self.close_recording()
+        try:
+            os.remove(self._rec_path)
+        except OSError:
+            pass
 
     def feed(self, chunk: np.ndarray) -> list[dict]:
         """Push one audio frame; return (and publish) any segments finalized by it.
@@ -76,8 +124,7 @@ class InPersonSession:
     def _feed_diarize(self, chunk: np.ndarray) -> list[Segment]:
         """Ingest one frame — buffer it (lossless) + diarize (streaming, fast) — WITHOUT ASR."""
         block = np.asarray(chunk, dtype=np.float32).ravel()
-        self._recording.append(block)
-        self._n += block.size
+        self._write_block(block)
         return list(self._diarizer.feed(block, self._sr))
 
     # ── decoupled API (the live WS path) ────────────────────────
@@ -98,10 +145,10 @@ class InPersonSession:
     # so a slow/cancelled diarize consumer can never lose recording audio (DiariZen re-diarizes it anyway).
 
     def append_recording(self, chunk: np.ndarray) -> None:
-        """Reader path: buffer one frame into the recording (lossless) — NO diarize, NO ASR. O(1)."""
+        """Reader path: buffer one frame into the on-disk recording (lossless int16 PCM) — NO diarize,
+        NO ASR. O(1) buffered write."""
         block = np.asarray(chunk, dtype=np.float32).ravel()
-        self._recording.append(block)
-        self._n += block.size
+        self._write_block(block)
 
     def diarize_only(self, chunk: np.ndarray) -> list[Segment]:
         """Diarize-consumer path: diarize one frame (streaming) → finalized spans. Does NOT buffer the
@@ -135,8 +182,9 @@ class InPersonSession:
         return self._handle_spans(self._diarizer.finish())
 
     def recording(self) -> np.ndarray:
-        """The full mono recording so far (for the post-pass handoff + Conclave upload)."""
-        return np.concatenate(self._recording) if self._recording else np.zeros(0, np.float32)
+        """The full mono recording so far (for the post-pass handoff + Conclave upload), read from the
+        on-disk int16 PCM file as float32."""
+        return self._read_pcm(0, None)
 
     # ── per-span ASR + publish ──────────────────────────────────
 
@@ -181,9 +229,10 @@ class InPersonSession:
         return seg
 
     def _slice(self, start_sec: float, end_sec: float) -> np.ndarray:
+        """Read just this span's audio from disk (seek + read the int16 byte range) — O(span), not the
+        old O(meeting) full-recording concatenate-per-span."""
         a = max(0, int(start_sec * self._sr))
         b = min(self._n, int(end_sec * self._sr))
         if b <= a:
             return np.zeros(0, np.float32)
-        full = self.recording()
-        return full[a:b]
+        return self._read_pcm(a * 2, (b - a) * 2)   # int16 = 2 bytes/sample

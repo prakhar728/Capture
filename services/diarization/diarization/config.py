@@ -35,6 +35,12 @@ TARGET_SAMPLE_RATE = 16_000  # all internal processing is 16 kHz mono
 
 # --- linker embedder (ephemeral cross-window CAM++; NOT identity, NOT a store) ---
 MODELS_DIR = Path(os.environ.get("CAPTURE_MODELS_DIR", str(Path(__file__).resolve().parent.parent / "models")))
+
+# In-person recording is streamed to an EPHEMERAL file on the CVM's ENCRYPTED disk (not buffered in RAM) —
+# staged for the meeting-end Conclave upload + DiariZen post-pass, then DELETED at finalize. This is NOT the
+# user's saved copy (that's the separate consented Conclave #30 path). In prod this must point at a real
+# encrypted-volume path (e.g. /app/recordings), NOT tmpfs. Default = a local dir for dev/tests.
+RECORDING_DIR = os.environ.get("CAPTURE_RECORDING_DIR", str(Path(__file__).resolve().parent.parent / "recordings"))
 ID_EMBEDDING_MODEL = os.environ.get("CAPTURE_LINK_EMBED", "campplus")
 ID_EMBEDDER_PATH = MODELS_DIR / f"{ID_EMBEDDING_MODEL}.onnx"
 ID_EMBEDDING_DIM = int(os.environ.get("CAPTURE_LINK_EMBED_DIM", "512"))
