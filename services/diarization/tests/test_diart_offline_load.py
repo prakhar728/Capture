@@ -18,7 +18,9 @@ from diarization.diart_engine import DiartDiarizer
 
 
 def test_enforce_offline_env_hard_sets_over_image_default(monkeypatch):
-    """The exact regression: the image ENV pre-sets HF_HUB_OFFLINE=0 — offline mode must still win."""
+    """The exact regression: the image ENV pre-sets HF_HUB_OFFLINE=0 — offline mode must still win
+    (default toggle, i.e. CAPTURE_DIART_OFFLINE unset → treated as "1")."""
+    monkeypatch.delenv("CAPTURE_DIART_OFFLINE", raising=False)  # default = offline
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")          # what deploy/Dockerfile.diart bakes
     monkeypatch.setenv("TRANSFORMERS_OFFLINE", "0")
 
@@ -30,9 +32,34 @@ def test_enforce_offline_env_hard_sets_over_image_default(monkeypatch):
 
 def test_enforce_offline_env_noop_when_online(monkeypatch):
     """offline=False must not silently force offline (keep the caller's explicit online choice)."""
+    monkeypatch.delenv("CAPTURE_DIART_OFFLINE", raising=False)
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     DiartDiarizer(offline=False)._enforce_offline_env()
     assert __import__("os").environ["HF_HUB_OFFLINE"] == "0"
+
+
+def test_env_toggle_forces_online_even_when_offline_true(monkeypatch):
+    """CAPTURE_DIART_OFFLINE=0 is the master switch → ONLINE, overriding offline=True. Needed because
+    the current diart image has no complete baked cache (offline → LocalEntryNotFoundError); the sweep
+    + live service load pyannote online with HF_TOKEN. _enforce_offline_env must leave HF_HUB_OFFLINE
+    untouched (stays at the image's "0") so huggingface_hub resolves online."""
+    monkeypatch.setenv("CAPTURE_DIART_OFFLINE", "0")
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+
+    d = DiartDiarizer(offline=True)
+    assert d._offline_effective() is False             # env overrides the constructor's offline=True
+    d._enforce_offline_env()
+    assert __import__("os").environ["HF_HUB_OFFLINE"] == "0"   # NOT forced to "1" → online allowed
+
+
+def test_offline_effective_default_and_toggle(monkeypatch):
+    monkeypatch.delenv("CAPTURE_DIART_OFFLINE", raising=False)
+    assert DiartDiarizer(offline=True)._offline_effective() is True    # default = offline
+    assert DiartDiarizer(offline=False)._offline_effective() is False  # explicit online
+    monkeypatch.setenv("CAPTURE_DIART_OFFLINE", "1")
+    assert DiartDiarizer(offline=True)._offline_effective() is True
+    monkeypatch.setenv("CAPTURE_DIART_OFFLINE", "0")
+    assert DiartDiarizer(offline=True)._offline_effective() is False   # master switch → online
 
 
 class _FakeLazyModel:

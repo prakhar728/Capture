@@ -78,16 +78,30 @@ class DiartDiarizer(StreamingDiarizer):
 
     # ── model loading (lazy: importing this module must not require torch) ──
 
+    def _offline_effective(self) -> bool:
+        """Effective offline mode. ``CAPTURE_DIART_OFFLINE`` is the master switch:
+
+        - ``"0"`` → **ONLINE**: do not force offline; resolve models over the network with ``HF_TOKEN``.
+          Required for the current diart image, which has **no complete baked pyannote cache** (only
+          ``pytorch_model.bin``, not the snapshot/config), so offline finds nothing
+          (``LocalEntryNotFoundError``). The live ``capture-diart`` service has always loaded online.
+        - unset / ``"1"`` (default) → honor the constructor's ``offline`` flag (``True`` by default =
+          the no-egress prod posture: load from a baked cache).
+        """
+        if os.environ.get("CAPTURE_DIART_OFFLINE", "1") == "0":
+            return False
+        return self._offline
+
     def _enforce_offline_env(self) -> None:
-        """Force HF offline so diart's models load from the BAKED HF cache — no network egress or HF
-        token at runtime (the privacy guarantee in this module's docstring). Must HARD-SET, not
-        ``setdefault``: ``deploy/Dockerfile.diart`` pre-sets ``HF_HUB_OFFLINE=0``, which silently
-        DEFEATED the old setdefault → offline never engaged → pyannote tried to resolve the gated
-        ``pyannote/segmentation-3.0`` ONLINE at runtime. A container without egress/token then hit
-        pyannote's swallow-and-return-``None`` failure, surfacing only later as diart's cryptic
-        ``'NoneType' object has no attribute 'to'`` (the sweep-CVM bug). The live capture-diart
-        container only survived it by having HF_TOKEN + egress."""
-        if self._offline:
+        """Force HF offline (``HF_HUB_OFFLINE``/``TRANSFORMERS_OFFLINE=1``) so diart's models load from
+        the BAKED HF cache with no network egress or HF token — the privacy guarantee in this module's
+        docstring. Must HARD-SET, not ``setdefault``: ``deploy/Dockerfile.diart`` pre-sets
+        ``HF_HUB_OFFLINE=0``, which silently DEFEATED the old setdefault → offline never engaged →
+        pyannote resolved the gated ``pyannote/segmentation-3.0`` ONLINE and (missing egress/token) hit
+        pyannote's swallow-and-return-``None``, surfacing later as diart's cryptic ``'NoneType' object
+        has no attribute 'to'``. Gated by ``_offline_effective`` so ``CAPTURE_DIART_OFFLINE=0`` leaves
+        the env untouched → online resolution with ``HF_TOKEN`` (the sweep + the live service path)."""
+        if self._offline_effective():
             os.environ["HF_HUB_OFFLINE"] = "1"
             os.environ["TRANSFORMERS_OFFLINE"] = "1"
 

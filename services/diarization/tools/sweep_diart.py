@@ -172,7 +172,9 @@ def run_cell(cell: str, seconds: float, with_der: bool, dry_run: bool, python: s
             rec["der"] = None
             rec["der_note"] = "unavailable (no fixture in image)"
         else:
-            eval_env = _child_env({**vals, "CAPTURE_DIART_OFFLINE": "1", "CAPTURE_DIARIZER": "diart"})
+            # Inherit the container's CAPTURE_DIART_OFFLINE (do NOT force offline) so DER loads pyannote
+            # the SAME way bench does — online with HF_TOKEN on the no-cache image, offline on a baked one.
+            eval_env = _child_env({**vals, "CAPTURE_DIARIZER": "diart"})
             ev = subprocess.run(
                 [python, EVAL_DIART], cwd=SERVICE_ROOT, env=eval_env, capture_output=True, text=True,
             )
