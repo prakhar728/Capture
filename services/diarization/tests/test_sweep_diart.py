@@ -99,6 +99,17 @@ def test_logged_cells_ignores_header_and_bad_lines(tmp_path):
     assert sweep_diart.logged_cells(str(log)) == {"a", "b"}
 
 
+def test_fixtures_present_detects_wavs(tmp_path):
+    # empty / missing dir → False (RTF-only image); a dir with a .wav → True (DER can run)
+    assert sweep_diart.fixtures_present(str(tmp_path / "nope")) is False
+    (tmp_path / "empty").mkdir()
+    assert sweep_diart.fixtures_present(str(tmp_path / "empty")) is False
+    (tmp_path / "empty" / "spkA_1.wav").write_bytes(b"RIFF")
+    assert sweep_diart.fixtures_present(str(tmp_path / "empty")) is True
+    # the in-repo fixtures ARE present (this checkout has them)
+    assert sweep_diart.fixtures_present() is True
+
+
 def test_grid_cells_discovers_the_grid():
     cells = sweep_diart.grid_cells()
     assert "test-diart-0.5-2-1" in cells

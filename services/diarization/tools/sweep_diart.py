@@ -40,6 +40,15 @@ SERVICE_ROOT = os.path.dirname(_HERE)                         # services/diariza
 POLICIES_DIR = os.path.join(SERVICE_ROOT, "policies")
 BENCH = os.path.join(SERVICE_ROOT, "bench_rtf.py")
 EVAL_DIART = os.path.join(_HERE, "eval_diart.py")
+FIXTURES_DIR = os.path.join(SERVICE_ROOT, "tests", "fixtures", "speakers")
+
+
+def fixtures_present(fixtures_dir: str = FIXTURES_DIR) -> bool:
+    """Whether the labeled DER fixture clips are available (they may be omitted from an RTF-only
+    image build). RTF never needs them; the DER gate does."""
+    return os.path.isdir(fixtures_dir) and any(
+        f.endswith(".wav") for f in os.listdir(fixtures_dir)
+    )
 
 
 # ── pure parsers (unit-testable without a real diart run) ────────────────────────────────
@@ -156,16 +165,23 @@ def run_cell(cell: str, seconds: float, with_der: bool, dry_run: bool, python: s
         rec["error"] = (proc.stderr or "").strip()[-500:]
 
     if with_der:
-        eval_env = _child_env({**vals, "CAPTURE_DIART_OFFLINE": "1", "CAPTURE_DIARIZER": "diart"})
-        ev = subprocess.run(
-            [python, EVAL_DIART], cwd=SERVICE_ROOT, env=eval_env, capture_output=True, text=True,
-        )
-        edata = parse_eval_output(ev.stdout)
-        rec["der"] = edata.get("der")
-        if rec.get("ram_peak_mb") in (None, -1) and edata.get("eval_ram_peak_mb") not in (None, -1):
-            rec["ram_peak_mb"] = edata.get("eval_ram_peak_mb")
-        if ev.returncode != 0 and "error" not in rec:
-            rec["error"] = ("eval_diart: " + (ev.stderr or "").strip())[-500:]
+        if not fixtures_present():
+            # RTF (seeded synthetic clip) is the primary metric and always works; the DER gate needs a
+            # labeled fixture that may not be baked into the image (RTF-only build). Degrade cleanly —
+            # keep the RTF grid, don't fail the run (coordinator instruction).
+            rec["der"] = None
+            rec["der_note"] = "unavailable (no fixture in image)"
+        else:
+            eval_env = _child_env({**vals, "CAPTURE_DIART_OFFLINE": "1", "CAPTURE_DIARIZER": "diart"})
+            ev = subprocess.run(
+                [python, EVAL_DIART], cwd=SERVICE_ROOT, env=eval_env, capture_output=True, text=True,
+            )
+            edata = parse_eval_output(ev.stdout)
+            rec["der"] = edata.get("der")
+            if rec.get("ram_peak_mb") in (None, -1) and edata.get("eval_ram_peak_mb") not in (None, -1):
+                rec["ram_peak_mb"] = edata.get("eval_ram_peak_mb")
+            if ev.returncode != 0 and "error" not in rec:
+                rec["error"] = ("eval_diart: " + (ev.stderr or "").strip())[-500:]
     return rec
 
 
