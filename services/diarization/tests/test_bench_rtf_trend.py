@@ -75,6 +75,32 @@ def test_rss_slope_drops_sentinels_and_degenerate():
     assert one["slope_mb_per_min"] == 0.0 and one["peak_mb"] == 512
 
 
+def test_truncate_audio():
+    sig = np.arange(bench_rtf.SR * 20, dtype=np.float32)   # 20 s @16k
+    assert len(bench_rtf.truncate_audio(sig, None)) == len(sig)      # None → unchanged
+    assert len(bench_rtf.truncate_audio(sig, 0)) == len(sig)         # <=0 → unchanged
+    assert len(bench_rtf.truncate_audio(sig, 5)) == bench_rtf.SR * 5  # 5 s
+    assert len(bench_rtf.truncate_audio(sig, 999)) == len(sig)       # beyond end → unchanged
+
+
+def test_load_wav_guards_and_truncation(tmp_path):
+    import soundfile as sf
+    ok = tmp_path / "mono16k.wav"
+    sf.write(ok, np.zeros(bench_rtf.SR * 8, dtype=np.float32), bench_rtf.SR)   # 8 s mono 16k
+    assert len(bench_rtf.load_wav(str(ok))) == bench_rtf.SR * 8
+    assert len(bench_rtf.load_wav(str(ok), max_seconds=3)) == bench_rtf.SR * 3  # truncation path
+
+    stereo = tmp_path / "stereo.wav"
+    sf.write(stereo, np.zeros((bench_rtf.SR, 2), dtype=np.float32), bench_rtf.SR)
+    with pytest.raises(ValueError, match="mono"):
+        bench_rtf.load_wav(str(stereo))
+
+    wrong_sr = tmp_path / "sr8k.wav"
+    sf.write(wrong_sr, np.zeros(8000, dtype=np.float32), 8000)
+    with pytest.raises(ValueError, match="Hz"):
+        bench_rtf.load_wav(str(wrong_sr))
+
+
 def test_rss_to_mb_platform_normalization(monkeypatch):
     """ru_maxrss is KB on Linux, bytes on macOS — _rss_to_mb must yield MB on both, feeding the
     DIART-SWEEP log's ram_peak (the 8 GB CVM must not OOM). 0/negative → -1 sentinel."""

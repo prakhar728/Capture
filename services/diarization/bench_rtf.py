@@ -142,13 +142,41 @@ def _speechish(seconds: float) -> np.ndarray:
     return (base * env * turn * 0.3).astype(np.float32)
 
 
+def load_wav(path: str, max_seconds: float | None = None) -> np.ndarray:
+    """Load a real 16 kHz mono wav as float32 for the duration sweep (feeds diart the SAME way as
+    the synthetic clip). Enforces 16 kHz mono (the diart image pins 16k mono — a mismatch would make
+    RTF/DER meaningless, so fail loud). ``max_seconds`` truncates for the 5/10/15-min sweep points.
+    Pure I/O — the truncation math is the unit-testable part."""
+    import soundfile as sf
+    audio, sr = sf.read(path, dtype="float32", always_2d=False)
+    if audio.ndim > 1:
+        raise ValueError(f"{path}: expected mono, got {audio.ndim}-ch (diart runs 16k mono)")
+    if sr != SR:
+        raise ValueError(f"{path}: expected {SR} Hz, got {sr} Hz (resample to 16k first)")
+    return truncate_audio(audio, max_seconds)
+
+
+def truncate_audio(audio: np.ndarray, max_seconds: float | None) -> np.ndarray:
+    """Truncate a 16 kHz signal to ``max_seconds`` (None/<=0 → unchanged). Pure → unit-testable."""
+    if max_seconds is None or max_seconds <= 0:
+        return audio
+    return audio[: int(max_seconds * SR)]
+
+
 def main() -> None:
     argv = list(sys.argv[1:])
-    csv_path = None
-    if "--csv" in argv:
-        i = argv.index("--csv")
-        csv_path = argv[i + 1] if i + 1 < len(argv) else None
-        del argv[i:i + 2]
+
+    def _take(flag: str):
+        if flag in argv:
+            i = argv.index(flag)
+            val = argv[i + 1] if i + 1 < len(argv) else None
+            del argv[i:i + 2]
+            return val
+        return None
+
+    csv_path = _take("--csv")
+    wav_path = _take("--wav")                 # real-audio input (else the seeded synthetic clip)
+    max_seconds = _take("--max-seconds")      # truncate real audio (the 5/10/15-min sweep points)
     seconds = float(argv[0]) if len(argv) > 0 else 60.0
     step = float(argv[1]) if len(argv) > 1 else 0.5
 
@@ -163,7 +191,12 @@ def main() -> None:
     d = DiartDiarizer(step=step, latency=step)
     d.start("bench")
 
-    audio = _speechish(seconds)
+    if wav_path:
+        audio = load_wav(wav_path, float(max_seconds) if max_seconds else None)
+        print(f"[bench] real audio: {wav_path}  {len(audio)/SR:.1f}s"
+              f"{f' (truncated to {max_seconds}s)' if max_seconds else ''}", flush=True)
+    else:
+        audio = _speechish(seconds)
     frame = int(step * SR)
     frames = [audio[i:i + frame] for i in range(0, len(audio), frame)
               if len(audio[i:i + frame]) == frame]
