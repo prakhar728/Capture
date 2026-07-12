@@ -47,6 +47,26 @@ except ModuleNotFoundError:
 SR = 16_000
 
 
+def _rss_to_mb(raw: int) -> int:
+    """Normalize a `resource.getrusage(...).ru_maxrss` value to MB. Linux reports KB, macOS/BSD
+    report bytes — pure so the platform math is unit-testable without a real diart run."""
+    if raw <= 0:
+        return -1
+    divisor = 1024 if sys.platform == "darwin" else 1  # macOS: bytes→KB, then KB→MB below
+    kb = raw / divisor
+    return int(kb / 1024)
+
+
+def peak_rss_mb() -> int:
+    """This process's peak resident set size in MB (the diart cell's memory high-water mark).
+    Feeds the DIART-SWEEP log's `ram_peak` field — the 8 GB CVM must not OOM (deploy-guide G18)."""
+    try:
+        import resource
+        return _rss_to_mb(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    except Exception:  # noqa: BLE001 — memory reporting must never fail the bench
+        return -1
+
+
 def trend(per_ms, step: float) -> dict:
     """Pure H1-vs-H2 trend math over the per-step diarize-ms series (no diart needed → unit-testable).
 
@@ -132,6 +152,7 @@ def main() -> None:
     print(f"  per-step ms     : p50={np.percentile(per_ms,50):.0f}  "
           f"p95={np.percentile(per_ms,95):.0f}  max={per_ms.max():.0f}")
     print(f"  budget/step     : {step*1000:.0f} ms  (each step must finish under this for RTF<1)")
+    print(f"  peak rss        : {peak_rss_mb()} MB")
     print("============================")
 
     # H1-vs-H2 trend: does per-step ms RISE over the run (H2) or stay flat (H1)?

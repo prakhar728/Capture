@@ -10,11 +10,13 @@ Run in the DIART venv (torch 2.2.2; separate from the diarizen venv):
 """
 import glob
 import json
+import os
 import time
 
 import numpy as np
 import soundfile as sf
 
+from diarization import config
 from diarization.diart_engine import DiartDiarizer
 
 SR = 16_000
@@ -63,9 +65,14 @@ def _peak_rss_mb():
 def main():
     import torch
     audio, gold = _build(1)                       # ~24 s alternating
-    d = DiartDiarizer(offline=False)              # online: fetch gated pyannote/segmentation-3.0 once
+    # Honor the swept policy cell (DIART-SWEEP): step/latency from config (CAPTURE_DIART_STEP/LATENCY),
+    # offline from env (models are cached on the CVM → CAPTURE_DIART_OFFLINE=1 for the offline sweep;
+    # default 0 keeps the standalone "fetch gated segmentation-3.0 once" behavior).
+    step_sec = config.DIART_STEP
+    offline = os.environ.get("CAPTURE_DIART_OFFLINE", "0") == "1"
+    d = DiartDiarizer(step=step_sec, latency=config.DIART_LATENCY, offline=offline)
     d.start("eval")
-    step = int(0.5 * SR)
+    step = int(step_sec * SR)
     segs = []
     t0 = time.monotonic()
     for i in range(0, len(audio), step):
@@ -75,6 +82,7 @@ def main():
     dur = len(audio) / SR
     hyp = [(s.start, s.end, s.local_speaker) for s in segs]
     rec = {"engine": "diart", "device": "cpu",   # diart_engine forces device=cpu
+           "step_sec": step_sec, "offline": offline,
            "dur_sec": round(dur, 1), "segments": len(segs),
            "hyp_speakers": sorted({s.local_speaker for s in segs}),
            "gold_speakers": sorted({g[2] for g in gold}),

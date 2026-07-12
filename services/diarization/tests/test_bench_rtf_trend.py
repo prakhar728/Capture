@@ -44,3 +44,19 @@ def test_trend_degenerate_inputs():
     one = bench_rtf.trend([5.0], 0.5)
     assert one["slope_ms_per_step"] == 0.0
     assert one["deciles"] == [5.0]
+
+
+def test_rss_to_mb_platform_normalization(monkeypatch):
+    """ru_maxrss is KB on Linux, bytes on macOS — _rss_to_mb must yield MB on both, feeding the
+    DIART-SWEEP log's ram_peak (the 8 GB CVM must not OOM). 0/negative → -1 sentinel."""
+    monkeypatch.setattr(bench_rtf.sys, "platform", "linux")
+    assert bench_rtf._rss_to_mb(500 * 1024) == 500        # 500 MB expressed in KB
+    monkeypatch.setattr(bench_rtf.sys, "platform", "darwin")
+    assert bench_rtf._rss_to_mb(500 * 1024 * 1024) == 500  # 500 MB expressed in bytes
+    assert bench_rtf._rss_to_mb(0) == -1
+    assert bench_rtf._rss_to_mb(-1) == -1
+
+
+def test_peak_rss_mb_is_positive():
+    # the live process has a real RSS → a positive MB figure (not the -1 failure sentinel)
+    assert bench_rtf.peak_rss_mb() > 0
