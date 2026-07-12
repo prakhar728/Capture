@@ -152,7 +152,19 @@ class DiariZenDiarizer(StreamingDiarizer):
             from diarizen.pipelines.inference import DiariZenPipeline
         except ImportError:
             from diarizen import DiariZenPipeline  # type: ignore
-        pipeline = DiariZenPipeline.from_pretrained(self._model_name)
+        # A LOCAL hub dir (our own trained model) can't go through from_pretrained (it does an HF
+        # snapshot_download of the id) — construct the pipeline directly, resolving the fixed wespeaker
+        # embedder from the local HF cache. An HF repo id still takes the from_pretrained path.
+        if os.path.isdir(self._model_name):
+            import glob
+            _wesp = sorted(glob.glob(os.path.expanduser(
+                "~/.cache/huggingface/hub/models--pyannote--wespeaker-voxceleb-resnet34-LM/snapshots/*/pytorch_model.bin")))
+            if not _wesp:
+                raise RuntimeError("wespeaker embedder not cached (need pyannote/wespeaker-voxceleb-resnet34-LM)")
+            from pathlib import Path as _Path
+            pipeline = DiariZenPipeline(diarizen_hub=_Path(self._model_name), embedding_model=_wesp[0])
+        else:
+            pipeline = DiariZenPipeline.from_pretrained(self._model_name)
         # pyannote pipelines default to CPU — move to the GPU explicitly, else even a CUDA-enabled
         # torch runs the WavLM/VBx passes on CPU. "auto" only goes to cuda when a card is visible,
         # so the CPU image is unaffected (falls to cpu).
