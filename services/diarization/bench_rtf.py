@@ -67,6 +67,44 @@ def peak_rss_mb() -> int:
         return -1
 
 
+def cur_rss_mb() -> int:
+    """This process's CURRENT resident set size in MB — for the RAM-over-time curve (distinct from
+    ``peak_rss_mb``, which only ever rises). Linux: ``/proc/self/status`` ``VmRSS`` (true current, so
+    the curve can go flat/down — what tells diart-bounded from diart-growing). macOS has no /proc →
+    fall back to ``peak_rss_mb`` (peak is monotonic, so the Mac curve is a growth *envelope* only;
+    the authoritative curve is the Linux CVM run). -1 if unavailable."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) // 1024   # KB → MB
+    except OSError:
+        pass
+    return peak_rss_mb()
+
+
+def rss_slope(samples) -> dict:
+    """Pure RAM-growth math over an ``(audio_sec, rss_mb)`` sample series (no diart needed →
+    unit-testable). Linear-fits rss vs audio-seconds and reports the slope as **MB per minute of
+    audio** — the diart-RAM-vs-duration growth rate — plus first/last/peak. Samples with a -1
+    sentinel are dropped; <2 valid points → 0.0 slope (not an error).
+
+    Returns {"n", "first_mb", "last_mb", "peak_mb", "slope_mb_per_min"}."""
+    pts = [(float(a), float(r)) for a, r in samples if r is not None and r >= 0]
+    n = len(pts)
+    peak = int(max((r for _, r in pts), default=-1))
+    if n < 2:
+        return {"n": n,
+                "first_mb": int(pts[0][1]) if pts else -1,
+                "last_mb": int(pts[-1][1]) if pts else -1,
+                "peak_mb": peak, "slope_mb_per_min": 0.0}
+    xs = np.array([p[0] for p in pts], dtype=float)
+    ys = np.array([p[1] for p in pts], dtype=float)
+    slope_per_sec = float(np.polyfit(xs, ys, 1)[0])
+    return {"n": n, "first_mb": int(pts[0][1]), "last_mb": int(pts[-1][1]),
+            "peak_mb": peak, "slope_mb_per_min": slope_per_sec * 60.0}
+
+
 def trend(per_ms, step: float) -> dict:
     """Pure H1-vs-H2 trend math over the per-step diarize-ms series (no diart needed → unit-testable).
 
@@ -136,12 +174,17 @@ def main() -> None:
     print(f"[bench] warm-up feed (model load): {(time.perf_counter()-t)*1000:.0f} ms", flush=True)
 
     per = []
+    rss_samples = [(0.0, cur_rss_mb())]                 # post-warmup baseline
+    rss_every = max(1, int(round(5.0 / step)))          # sample RSS ~ every 5 s of audio
     t0 = time.perf_counter()
-    for f in frames[1:]:
+    for k, f in enumerate(frames[1:], start=1):
         s = time.perf_counter()
         d.feed(f, SR)
         per.append(time.perf_counter() - s)
+        if k % rss_every == 0:
+            rss_samples.append((k * step, cur_rss_mb()))
     wall = time.perf_counter() - t0
+    rss_samples.append((len(per) * step, cur_rss_mb()))  # final point
 
     audio_dur = len(per) * step
     per_ms = np.array(per) * 1000
@@ -164,6 +207,17 @@ def main() -> None:
           f"({tr['slope_ms_per_60s']:.1f} ms per 60 s of audio)")
     print(f"  verdict         : {'H2 (rising — diart state growth)' if tr['slope_ms_per_60s'] > 1.0 else 'H1 (flat — pure audio_q compounding)'}")
     print("--------------------------------------------------")
+
+    # RAM-over-time: does diart's OWN RSS grow with meeting duration (this bench never buffers the
+    # full recording — that's the service layer — so this isolates diart's own footprint)?
+    rs = rss_slope(rss_samples)
+    print("\n---------- RSS OVER TIME (diart RAM vs duration) ----------")
+    curve = "  ".join(f"{int(a)}s:{int(r)}MB" for a, r in rss_samples if r >= 0)
+    print(f"  samples         : {curve}")
+    print(f"  rss first/last  : {rs['first_mb']} -> {rs['last_mb']} MB  (peak {rs['peak_mb']} MB)")
+    print(f"  growth slope    : {rs['slope_mb_per_min']:.2f} MB per min of audio")
+    print(f"  verdict         : {'GROWS (diart RAM scales with duration)' if rs['slope_mb_per_min'] > 5.0 else 'FLAT (diart RAM bounded — linear live-RAM is the service buffer)'}")
+    print("-----------------------------------------------------------")
 
     if csv_path:
         with open(csv_path, "w") as fh:

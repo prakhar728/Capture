@@ -46,6 +46,35 @@ def test_trend_degenerate_inputs():
     assert one["deciles"] == [5.0]
 
 
+def test_rss_slope_rising_flat_and_normalization():
+    # rising RSS (audio_sec, rss_mb): +2 MB every 5 s of audio → +24 MB/min
+    rising = [(5.0 * i, 100.0 + 2.0 * i) for i in range(13)]   # 0..60s, 100->124 MB
+    rs = bench_rtf.rss_slope(rising)
+    assert rs["n"] == 13
+    assert rs["first_mb"] == 100 and rs["last_mb"] == 124 and rs["peak_mb"] == 124
+    assert rs["slope_mb_per_min"] == pytest.approx(24.0, abs=1e-6)   # 2 MB / 5 s = 24 MB/min
+
+    # flat RSS → slope ≈ 0, peak == the level
+    flat = [(5.0 * i, 640.0) for i in range(13)]
+    rf = bench_rtf.rss_slope(flat)
+    assert rf["slope_mb_per_min"] == pytest.approx(0.0, abs=1e-9)
+    assert rf["peak_mb"] == 640
+
+
+def test_rss_slope_drops_sentinels_and_degenerate():
+    # -1 sentinels (RSS unavailable) are dropped, not fit
+    mixed = [(0.0, -1), (5.0, 200.0), (10.0, 210.0)]
+    rs = bench_rtf.rss_slope(mixed)
+    assert rs["n"] == 2 and rs["first_mb"] == 200 and rs["last_mb"] == 210
+    assert rs["slope_mb_per_min"] == pytest.approx(120.0, abs=1e-6)   # +10 MB / 5 s
+
+    # degenerate: empty / single valid point → 0.0 slope, no raise
+    assert bench_rtf.rss_slope([])["slope_mb_per_min"] == 0.0
+    assert bench_rtf.rss_slope([])["peak_mb"] == -1
+    one = bench_rtf.rss_slope([(0.0, 512.0)])
+    assert one["slope_mb_per_min"] == 0.0 and one["peak_mb"] == 512
+
+
 def test_rss_to_mb_platform_normalization(monkeypatch):
     """ru_maxrss is KB on Linux, bytes on macOS — _rss_to_mb must yield MB on both, feeding the
     DIART-SWEEP log's ram_peak (the 8 GB CVM must not OOM). 0/negative → -1 sentinel."""
