@@ -386,6 +386,12 @@ async def _finalize_inperson(uid: str, live: _LiveInPerson, *, already_flushed: 
             metrics.sample("diart", "session_duration_sec", time.monotonic() - live.started_at)
         except Exception:  # noqa: BLE001
             pass
+        # Delete the ephemeral on-disk recording — the post-pass + upload already hold `rec` in RAM, so the
+        # file is no longer needed. Runs regardless of the user's save choice (the consented copy is separate).
+        try:
+            session.cleanup_recording()
+        except Exception:  # noqa: BLE001 — cleanup must never mask the finalize outcome
+            pass
         async with _SESSIONS_LOCK:
             if _SESSIONS.get(uid) is live:
                 _SESSIONS.pop(uid, None)
@@ -623,6 +629,10 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             if _SESSIONS.get(uid) is live and not live.finalizing:
                 if cancelled:
                     _SESSIONS.pop(uid, None)
+                    try:
+                        live.session.cleanup_recording()   # 4001 discard → delete the ephemeral recording now
+                    except Exception:  # noqa: BLE001 — never let cleanup crash the uninterruptible teardown
+                        pass
                 else:
                     live.detached_at = time.monotonic()
                     metrics.incr("ws_drops")

@@ -131,6 +131,28 @@ def test_inperson_ws_publishes_speaker_attributed_then_done(client, monkeypatch)
     assert pub.published, "segments must hit the Redis publisher"
 
 
+def test_inperson_recording_file_deleted_after_finalize(client, monkeypatch, tmp_path):
+    """DS2: the ephemeral on-disk recording (<RECORDING_DIR>/<uid>.pcm) is DELETED at finalize (Stop path),
+    regardless of the save choice — so it never accumulates on disk."""
+    from diarization.publisher import InMemoryPublisher
+
+    monkeypatch.setattr(service.config, "RECORDING_DIR", str(tmp_path))   # InPersonSession reads this in __init__
+    monkeypatch.setattr(service, "NearWhisperTranscriber",
+                        lambda: type("A", (), {"transcribe": lambda self, a, sr: "hi"})())
+    monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
+    monkeypatch.setattr(service.config, "CONCLAVE_AUDIO_CHUNK_URL", "")
+    monkeypatch.setattr(service.config, "POSTPASS_URL", "")
+    frame = np.zeros(int(0.5 * SR), dtype=np.float32).astype("<i2").tobytes()
+    uid = "recdel"
+    with client.websocket_connect(f"/v1/inperson/stream?uid={uid}&workspace=ws1&token={TOKEN}") as ws:
+        for _ in range(6):
+            ws.send_bytes(frame)
+        ws.send_bytes(b"")
+        while ws.receive_json().get("type") != "done":
+            pass
+    assert not (tmp_path / f"{uid}.pcm").exists(), "ephemeral recording must be deleted at finalize"
+
+
 def _run_inperson_ws(client, monkeypatch, query: str):
     """Drive a full in-person WS session, recording upload/notify calls (Task #30)."""
     from diarization.publisher import InMemoryPublisher
