@@ -78,11 +78,35 @@ class DiartDiarizer(StreamingDiarizer):
 
     # ── model loading (lazy: importing this module must not require torch) ──
 
-    def _build_pipeline(self):
+    def _enforce_offline_env(self) -> None:
+        """Force HF offline so diart's models load from the BAKED HF cache — no network egress or HF
+        token at runtime (the privacy guarantee in this module's docstring). Must HARD-SET, not
+        ``setdefault``: ``deploy/Dockerfile.diart`` pre-sets ``HF_HUB_OFFLINE=0``, which silently
+        DEFEATED the old setdefault → offline never engaged → pyannote tried to resolve the gated
+        ``pyannote/segmentation-3.0`` ONLINE at runtime. A container without egress/token then hit
+        pyannote's swallow-and-return-``None`` failure, surfacing only later as diart's cryptic
+        ``'NoneType' object has no attribute 'to'`` (the sweep-CVM bug). The live capture-diart
+        container only survived it by having HF_TOKEN + egress."""
         if self._offline:
-            # no network egress at runtime — models come from local HF cache / baked dir
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    @staticmethod
+    def _require_loaded(name: str, model) -> None:
+        """Force diart's lazy load NOW and fail fast with an actionable error. diart loads a model on
+        first ``.to()``/call, and pyannote's ``Model.from_pretrained`` returns ``None`` (rather than
+        raising) when the model can't be resolved — so a bad load otherwise only explodes deep inside
+        diart as ``None.to(device)``. Loading here also warms the pipeline like the live service."""
+        model.load()
+        if getattr(model, "model", None) is None:
+            raise RuntimeError(
+                f"diart {name} model failed to load (HF_HUB_OFFLINE={os.environ.get('HF_HUB_OFFLINE')}): "
+                "not in the baked HF cache and not fetchable (missing HF_TOKEN/egress, or gated-repo "
+                "terms not accepted). Bake the model into the image, or provide HF_TOKEN + egress."
+            )
+
+    def _build_pipeline(self):
+        self._enforce_offline_env()
         import torch
         # #29a: CPU diarization is thread-bound. Pin torch's intra-op threads to the OMP budget
         # (compose sets OMP_NUM_THREADS=4 = the CVM's 4 vCPUs); torch's default can otherwise
@@ -96,6 +120,10 @@ class DiartDiarizer(StreamingDiarizer):
 
         seg = dm.SegmentationModel.from_pretrained(self._segmentation, use_hf_token=self._hf_token)
         emb = dm.EmbeddingModel.from_pretrained(self._embedding, use_hf_token=self._hf_token)
+        # Load eagerly (offline, from the baked cache) so a resolution failure raises a clear error
+        # here instead of pyannote's silent None → diart's None.to(device) crash on first feed.
+        self._require_loaded("segmentation", seg)
+        self._require_loaded("embedding", emb)
         cfg = SpeakerDiarizationConfig(
             segmentation=seg, embedding=emb,
             step=self._step, latency=self._latency,
