@@ -23,6 +23,16 @@ CAPTURE_POLICY=test-diart-step1 ./run_policy.sh python bench_rtf.py 60 "$CAPTURE
 `run_policy.sh` sources `policies/${CAPTURE_POLICY:-prod}.env`, exports `CAPTURE_POLICY` +
 `CAPTURE_RUN_ID`, then `exec`s the given command.
 
+## DIART-SWEEP grid (`test-diart-<step>-<omp>-<batch>.env`)
+The RTF<1 search cells (`task-plan/p0-diarization/DIART-SWEEP.md`). Sweep the diart perf levers on the
+4-vCPU CVM and let the data pick — do **not** assume any single cell wins. Driven by `tools/sweep_diart.py`.
+- **step × OMP** (batch=1) are diart's real perf levers: `0.5/1.0/1.5/2.0` × `2/3/4`.
+  `0.5-2-1` = the prod baseline (threads backwards on a 4-vCPU box); `1.0-4-1` = the old fix-plan candidate.
+- **batch** (`1.0-4-{2,4}`) is a DiariZen/perf knob — diart is `buffer_with_count=1`, so expect ~no RTF
+  effect; the cells characterize that rather than assume it.
+- Every cell holds `step ≤ latency ≤ 5.0` (diart's constraint). The winner = lowest RTF **with headroom**
+  (≤ ~0.7) that **holds DER** — then stage-on-win.
+
 ## Stage on win
 When a sweep cell wins, **copy its winning values into the sealed deploy env**
 (`environments/deploy-tonight.env`) — this matches the existing sealed-env deploy model. **Never point
