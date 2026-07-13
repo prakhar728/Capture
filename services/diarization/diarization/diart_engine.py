@@ -138,12 +138,18 @@ class DiartDiarizer(StreamingDiarizer):
         # here instead of pyannote's silent None → diart's None.to(device) crash on first feed.
         self._require_loaded("segmentation", seg)
         self._require_loaded("embedding", emb)
-        # Axis B (DIART-LIVE-ENGINE-ABLATIONS): CAPTURE_DIART_EMBED_QUANT=dynamic wraps the loaded
-        # embedder's torch module in PyTorch dynamic int8 (Linear-only). ~no speedup on this Conv-heavy
-        # ResNet — this path exists purely as a cheap, platform-independent DER read on "does int8 wreck
-        # accuracy?" before investing in the ONNX Conv-quant (Axis C). Live diart is a preview (TD
-        # post-pass is authoritative), so a small DER drift is acceptable. Off by default (fp32).
-        if os.environ.get("CAPTURE_DIART_EMBED_QUANT", "").lower() == "dynamic":
+        # Axis C (DIART-LIVE-ENGINE-ABLATIONS): CAPTURE_DIART_EMBED_INT8=<path.onnx> swaps diart's
+        # wespeaker resnet for the int8 ONNX export (fbank stays exact fp32; int8 hits the Conv). This is
+        # the gated live-diart speedup; the fp32 wespeaker stays default. Mutually exclusive with the
+        # Axis B dynamic-quant flag (both quantize the same embedder — ONNX wins if both are set).
+        int8_onnx = os.environ.get("CAPTURE_DIART_EMBED_INT8", "").strip()
+        if int8_onnx:
+            from .diart_onnx_embed import OnnxResnetEmbedder
+            emb.model = OnnxResnetEmbedder(emb.model, int8_onnx)
+        # Axis B: CAPTURE_DIART_EMBED_QUANT=dynamic wraps the loaded embedder's torch module in PyTorch
+        # dynamic int8 (Linear-only). ~no speedup on this Conv-heavy ResNet — a cheap, platform-independent
+        # DER read on "does int8 wreck accuracy?" before the ONNX Conv-quant. Off by default (fp32).
+        elif os.environ.get("CAPTURE_DIART_EMBED_QUANT", "").lower() == "dynamic":
             self._quantize_embedder_dynamic(emb)
         cfg = SpeakerDiarizationConfig(
             segmentation=seg, embedding=emb,
