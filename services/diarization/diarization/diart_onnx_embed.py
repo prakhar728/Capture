@@ -42,6 +42,15 @@ class OnnxResnetEmbedder(torch.nn.Module):
 
             opts = ort.SessionOptions()
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            # Thread control (CVM-critical): onnxruntime spins up its OWN intra-op pool (default =
+            # core count) on top of torch's OMP threads → on a 4-vCPU CVM that's ~8 threads fighting
+            # 4 cores → thrash that can make int8 SLOWER than fp32 despite faster kernels. Pin the ORT
+            # session to CAPTURE_DIART_ONNX_INTRA_THREADS (inter-op serial) so it shares, not doubles,
+            # the budget. Unset → ORT default (the original behaviour).
+            intra = os.environ.get("CAPTURE_DIART_ONNX_INTRA_THREADS", "").strip()
+            if intra:
+                opts.intra_op_num_threads = int(intra)
+                opts.inter_op_num_threads = 1
             self._session = ort.InferenceSession(
                 self._onnx_path, sess_options=opts, providers=["CPUExecutionProvider"]
             )
