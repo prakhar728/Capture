@@ -585,7 +585,9 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
                 _t0 = time.monotonic()
                 spans = await run_in_threadpool(session.diarize_only, chunk)
                 if chunk_sec > 0:
-                    metrics.note_rtf((time.monotonic() - _t0) / chunk_sec)
+                    # pass compute-time + audio-seconds separately; RTF is duration-weighted at flush
+                    # (immune to the frame-vs-step size — the old (…/chunk_sec) 2× over-reported).
+                    metrics.note_rtf(time.monotonic() - _t0, chunk_sec)
                 for span in spans:
                     _enqueue(span)
             finally:

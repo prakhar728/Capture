@@ -29,9 +29,12 @@ log = logging.getLogger(__name__)
 
 STREAM = os.environ.get("CAPTURE_METRICS_STREAM", "capture_metrics")
 FLUSH_SEC = float(os.environ.get("CAPTURE_METRICS_FLUSH_SEC", "5"))
+# RTF is reported over a ROLLING window (smooth, updated every flush) — 10 s reads far cleaner than a
+# per-5 s-flush number that jitters with speech density.
+RTF_WINDOW_SEC = float(os.environ.get("CAPTURE_RTF_WINDOW_SEC", "10"))
 
 _lock = Lock()
-_rtf: list[float] = []
+_rtf: list[tuple[float, float, float]] = []   # (t_monotonic, diarize_compute_sec, audio_sec)
 _lag: list[float] = []
 _asr_ms: list[float] = []
 _counters: dict[str, int] = {}
@@ -59,12 +62,16 @@ def enabled() -> bool:
 
 # ── hot-path note functions (O(1), never raise) ──────────────────────────────
 
-def note_rtf(rtf: float) -> None:
+def note_rtf(compute_sec: float, audio_sec: float) -> None:
+    """Record one diarize call's wall-time + the audio it consumed. RTF is computed DURATION-WEIGHTED at
+    flush (Σcompute/Σaudio over the rolling window), NOT per-call — so it's immune to the WS-frame-vs-step
+    size mismatch (no 2× inflation) and to buffering calls (which add ~0 compute AND their audio, so they
+    average in correctly instead of showing up as spurious rtf≈0)."""
     if not enabled():
         return
     try:
         with _lock:
-            _rtf.append(float(rtf))
+            _rtf.append((time.monotonic(), float(compute_sec), float(audio_sec)))
     except Exception:  # noqa: BLE001
         pass
 
@@ -131,20 +138,45 @@ def _pctl(xs: list[float], p: float) -> float:
     return s[k]
 
 
+def _rtf_samples(entries: list[tuple[float, float, float]]) -> list[dict]:
+    """Wire-shaped RTF samples from rolling `(t_monotonic, compute_sec, audio_sec)` entries. PURE →
+    unit-testable. `rtf` = Σcompute/Σaudio (the TRUE real-time factor: duration-weighted, so it's immune
+    to frame-vs-step size — no 2× inflation — and buffering calls with ~0 compute average in instead of
+    reading as rtf≈0). `rtf_p95`/`rtf_max` = p95/max of per-1 s-bucket RTFs (the worst second in the
+    window, a meaningful tail — not the worst single frame)."""
+    total_c = sum(c for _t, c, _a in entries)
+    total_a = sum(a for _t, _c, a in entries)
+    if total_a <= 0:
+        return []
+    rtf = total_c / total_a
+    buckets: dict[int, list[float]] = {}
+    for t, c, a in entries:
+        cur = buckets.setdefault(int(t), [0.0, 0.0])
+        cur[0] += c; cur[1] += a
+    bucket_rtfs = [c / a for c, a in buckets.values() if a > 0]
+    return [
+        {"kind": "sample", "source": "diart", "metric": "rtf", "value": rtf},
+        {"kind": "sample", "source": "diart", "metric": "rtf_p95", "value": _pctl(bucket_rtfs, 95)},
+        {"kind": "sample", "source": "diart", "metric": "rtf_max",
+         "value": max(bucket_rtfs) if bucket_rtfs else rtf},
+    ]
+
+
 def _drain_window() -> list[dict]:
-    """Snapshot + reset the aggregation window. Returns wire-shaped messages."""
+    """Snapshot the aggregation window. lag/asr/counters reset per-flush (responsive); rtf is a ROLLING
+    RTF_WINDOW_SEC window (pruned by age, NOT cleared) so it stays smooth. Returns wire-shaped messages."""
     with _lock:
-        rtf, lag, asr = _rtf[:], _lag[:], _asr_ms[:]
+        _now = time.monotonic()
+        _rtf[:] = [e for e in _rtf if _now - e[0] <= RTF_WINDOW_SEC]   # prune old; keep the rolling window
+        rtf_entries = list(_rtf)
+        lag, asr = _lag[:], _asr_ms[:]
         counters = dict(_counters)
         discrete = _discrete[:]
-        _rtf.clear(); _lag.clear(); _asr_ms.clear()
+        _lag.clear(); _asr_ms.clear()
         _counters.clear(); _discrete.clear()
 
     msgs: list[dict] = list(discrete)
-    if rtf:
-        msgs.append({"kind": "sample", "source": "diart", "metric": "rtf", "value": _pctl(rtf, 50)})
-        msgs.append({"kind": "sample", "source": "diart", "metric": "rtf_p95", "value": _pctl(rtf, 95)})
-        msgs.append({"kind": "sample", "source": "diart", "metric": "rtf_max", "value": max(rtf)})
+    msgs.extend(_rtf_samples(rtf_entries))
     if lag:
         msgs.append({"kind": "sample", "source": "diart", "metric": "lag_sec", "value": max(lag)})
         msgs.append({"kind": "sample", "source": "diart", "metric": "lag_mean_sec",

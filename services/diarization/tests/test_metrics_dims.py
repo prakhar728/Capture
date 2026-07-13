@@ -25,9 +25,11 @@ def _reset_metrics_state():
     ourselves to prevent cross-test policy/run leakage.
     """
     metrics._ctx.clear()
+    metrics._rtf.clear()     # rtf is a ROLLING window (drain prunes by age, not clears) — reset for isolation
     metrics._drain_window()  # discard anything left from a prior test
     yield
     metrics._ctx.clear()
+    metrics._rtf.clear()
     metrics._drain_window()
 
 
@@ -50,7 +52,7 @@ def test_enabled_by_default():
 def test_rtf_sample_stamped_with_context():
     # (a) STAMPED: context set before recording → drained rtf sample carries policy/run dims.
     metrics.set_context("test-x", "run-1")
-    metrics.note_rtf(0.8)
+    metrics.note_rtf(0.8, 1.0)
 
     msgs = metrics._drain_window()
     sample = _rtf_sample(msgs)
@@ -61,7 +63,7 @@ def test_rtf_sample_stamped_with_context():
 
 def test_rtf_sample_not_stamped_without_context():
     # (b) NOT STAMPED: no context set → drained rtf sample must NOT carry policy/run dims.
-    metrics.note_rtf(0.8)
+    metrics.note_rtf(0.8, 1.0)
 
     msgs = metrics._drain_window()
     sample = _rtf_sample(msgs)
