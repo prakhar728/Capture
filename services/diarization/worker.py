@@ -40,7 +40,7 @@ def fetch_audio(audio_ref: str) -> bytes:
 
 
 def post_result(callback_url: str, job_id: str, segments: list[dict], authoritative: bool,
-                elapsed: float | None = None) -> None:
+                elapsed: float | None = None, timings: dict | None = None) -> None:
     """POST the diarization result back to Conclave's /api/diarize/result callback."""
     import httpx
 
@@ -48,8 +48,26 @@ def post_result(callback_url: str, job_id: str, segments: list[dict], authoritat
     body = {"job_id": job_id, "segments": segments, "authoritative": authoritative}
     if elapsed is not None:
         body["elapsed"] = elapsed  # operator cockpit: per-clip diarization time
+    if timings:
+        body["timings"] = timings  # POSTPASS-TIMING-WATERFALL: per-stage seconds for the cockpit
     resp = httpx.post(callback_url, headers=headers, json=body, timeout=60.0)
     resp.raise_for_status()
+
+
+def _stage_timings(enqueued_at, *, fetch_sec: float, decode_sec: float, diarize_sec: float,
+                   claim_wall: float) -> dict:
+    """Assemble the post-pass timing waterfall (seconds). fetch/decode/diarize are monotonic durations
+    (single-clock, exact). ``queue_wait_sec`` needs the producer's epoch ``enqueued_at`` and is a
+    cross-machine subtraction (worker claim_wall − Conclave enqueued_at) → relies on NTP; clamped ≥0 and
+    omitted if the producer didn't stamp it (old Conclave). Never raises."""
+    t = {"fetch_sec": round(fetch_sec, 3), "decode_sec": round(decode_sec, 3),
+         "diarize_sec": round(diarize_sec, 3)}
+    try:
+        if enqueued_at is not None:
+            t["queue_wait_sec"] = round(max(0.0, claim_wall - float(enqueued_at)), 3)
+    except (TypeError, ValueError):
+        pass  # malformed enqueued_at → just omit queue_wait, keep the durations
+    return t
 
 
 def _gpu_sample() -> dict | None:
@@ -109,19 +127,27 @@ def process_job(fields: dict, *, client, msg_id: str, diarizer=None,
         return "skipped"
 
     # fetch → decode → diarize → callback. Any raise leaves the entry pending for reclaim.
+    # POSTPASS-TIMING-WATERFALL: time each stage (monotonic durations) + queue_wait (epoch vs enqueued_at).
+    claim_wall = time.time()
+    tf = time.monotonic()
     audio_bytes = fetch(audio_ref)
+    td = time.monotonic()
     audio = decode_to_mono(audio_bytes)
     diar = diarizer or build_diarizer()
     t0 = time.monotonic()
     transcript = run_diarize(audio, workspace, diarizer=diar)
+    diarize_sec = time.monotonic() - t0
     segments = transcript.get("segments", [])
-    post(callback_url, job_id, segments, authoritative)
+    timings = _stage_timings(payload.get("enqueued_at"), fetch_sec=td - tf,
+                             decode_sec=t0 - td, diarize_sec=diarize_sec, claim_wall=claim_wall)
+    post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings)
 
     if job_id:
         jobqueue.set_status(client, job_id, "done", segments=len(segments),
-                            elapsed=round(time.monotonic() - t0, 3))
+                            elapsed=round(diarize_sec, 3))
     jobqueue.ack(client, msg_id)
-    log.info("worker: job %s done (%d segs, %.1fs)", job_id, len(segments), time.monotonic() - t0)
+    log.info("worker: job %s done (%d segs, diarize %.1fs, timings %s)", job_id, len(segments),
+             diarize_sec, timings)
     return "done"
 
 
@@ -223,16 +249,23 @@ def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_aud
 
     beat = threading.Thread(target=_beat, daemon=True)
     beat.start()
-    t0 = time.monotonic()
+    # POSTPASS-TIMING-WATERFALL: same per-stage timing as the Redis path.
+    claim_wall = time.time()
+    tf = time.monotonic()
     try:
         audio_bytes = fetch(audio_ref)
+        td = time.monotonic()
         audio = decode_to_mono(audio_bytes)
         diar = diarizer or build_diarizer()
+        t0 = time.monotonic()
         transcript = run_diarize(audio, workspace, diarizer=diar)
+        diarize_sec = time.monotonic() - t0
         segments = transcript.get("segments", [])
-        post(callback_url, job_id, segments, authoritative, time.monotonic() - t0)   # server xacks; elapsed=per-clip diarize time
-        log.info("worker(http): job %s done (%d segs, %.1fs)", job_id, len(segments),
-                 time.monotonic() - t0)
+        timings = _stage_timings(payload.get("enqueued_at"), fetch_sec=td - tf,
+                                 decode_sec=t0 - td, diarize_sec=diarize_sec, claim_wall=claim_wall)
+        post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings)  # server xacks
+        log.info("worker(http): job %s done (%d segs, diarize %.1fs, timings %s)", job_id,
+                 len(segments), diarize_sec, timings)
         return "done"
     finally:
         stop.set()
