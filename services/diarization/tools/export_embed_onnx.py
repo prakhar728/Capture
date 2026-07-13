@@ -60,9 +60,15 @@ class _ResnetOnly(torch.nn.Module):
 
 def export(module: torch.nn.Module, out_path: str, opset: int = 17) -> None:
     net = _ResnetOnly(module.resnet).eval()
-    # 5 s window (diart's cfg.duration) -> fbank (1, 498, 80); 63 = a realistic (coarser) weights res.
+    # 5 s window (diart's cfg.duration) -> fbank (1, 498, 80). CRITICAL: trace with weights frames
+    # DELIBERATELY != the resnet's internal feature-frame count (~63 for 5 s). StatsPool only emits its
+    # F.interpolate(weights, size=num_frames) node when ``num_frames != num_weights`` at trace time; tracing
+    # with matching counts bakes the NO-interpolate branch → the graph then broadcast-fails at runtime
+    # whenever real diart passes 63-frame weights against a different-length feature map (63-by-293). Using
+    # a mismatched count here bakes the interpolate branch, and its ``size`` derives from the dynamic
+    # feature axis → it generalizes to every span length. (parity() below guards this with fixed weights.)
     fbank = module.compute_fbank(torch.randn(1, 1, 5 * SR))
-    weights = torch.rand(1, 63)
+    weights = torch.rand(1, 100)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     torch.onnx.export(
         net,
@@ -85,7 +91,10 @@ def parity(module: torch.nn.Module, out_path: str, gate: float = 0.9999) -> int:
     import onnxruntime as ort
 
     sess = ort.InferenceSession(out_path, providers=["CPUExecutionProvider"])
-    cases = [(1 * SR, 13), (3 * SR, 38), (5 * SR, 63), (8 * SR, 100)]  # (samples, weights-frames)
+    # FIXED 63-frame weights across ALL span lengths — this is what real diart does (segmentation-res
+    # weights vs a variable feature map), so it exercises the StatsPool interpolate path. (An earlier
+    # version matched weights to each length and silently passed the un-interpolated graph.)
+    cases = [(1 * SR, 63), (3 * SR, 63), (5 * SR, 63), (8 * SR, 63)]  # (samples, weights-frames)
     worst = 1.0
     for samples, frames in cases:
         wave = torch.randn(1, 1, samples)
