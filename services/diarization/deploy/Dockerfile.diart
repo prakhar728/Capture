@@ -35,14 +35,11 @@ COPY service.py .
 COPY clients ./clients
 COPY models/campplus.onnx ./models/campplus.onnx
 
-# DIART-SWEEP harness (DIART-SWEEP.md) — baked so the CPU RTF<1 sweep runs offline in a throwaway
-# CVM with NO ssh/docker-cp needed (the image is self-contained): the bench, the runner, and the grid
-# policy cells. RTF uses a seeded synthetic clip (no external audio). We do NOT bake tests/fixtures —
-# prod images never carry test fixtures, and shipping labeled voice clips to a public registry is not
-# something we do; the eval_diart DER gate logs "unavailable (no fixture)" and the RTF grid is unaffected.
-COPY bench_rtf.py .
-COPY tools ./tools
-COPY policies ./policies
+# NOTE: the diart RTF-sweep / int8-eval dev tooling (`bench_rtf.py`, `tools/`, `policies/`) is deliberately
+# NOT baked into the prod image — prod runs only `uvicorn service:app` and never execs the sweep. The tools
+# stay in the repo for dev; to build a dev image that re-includes them, add a `--build-arg WITH_DEV_TOOLS=1`
+# stage. (The int8 ablation itself was archived to tag `ablation/diart-int8-2026-07-13` and pruned; see
+# task-plan/p0-diarization/OBSERVATIONS-track-C.md.) Tests/fixtures were never baked either.
 
 # bake the diart models: gated pyannote/segmentation-3.0 (HF secret + terms accepted) + ungated wespeaker.
 RUN --mount=type=secret,id=hf_token \
