@@ -61,6 +61,20 @@ def test_rtf_sample_stamped_with_context():
     assert sample.get("dims") == {"policy": "test-x", "run": "run-1"}
 
 
+def test_cgroup_cpu_pct_math():
+    # 1 core fully used over 1 s wall, 1-core box → 100%
+    assert metrics._cgroup_cpu_pct((0, 0.0), (1_000_000, 1.0), 1) == pytest.approx(100.0)
+    # 2 cores over 1 s on a 4-core box → 50% of total capacity
+    assert metrics._cgroup_cpu_pct((0, 0.0), (2_000_000, 1.0), 4) == pytest.approx(50.0)
+    # idle (no cpu time consumed) → 0
+    assert metrics._cgroup_cpu_pct((5_000_000, 10.0), (5_000_000, 11.0), 4) == 0.0
+    # clamp: >100% oversubscription reads 100 (not 125)
+    assert metrics._cgroup_cpu_pct((0, 0.0), (5_000_000, 1.0), 4) == 100.0
+    # degenerate: Δwall<=0 or ncpus<=0 → 0 (no divide-by-zero)
+    assert metrics._cgroup_cpu_pct((0, 5.0), (1_000_000, 5.0), 4) == 0.0
+    assert metrics._cgroup_cpu_pct((0, 0.0), (1_000_000, 1.0), 0) == 0.0
+
+
 def test_rtf_sample_not_stamped_without_context():
     # (b) NOT STAMPED: no context set → drained rtf sample must NOT carry policy/run dims.
     metrics.note_rtf(0.8, 1.0)

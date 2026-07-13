@@ -35,6 +35,7 @@ RTF_WINDOW_SEC = float(os.environ.get("CAPTURE_RTF_WINDOW_SEC", "10"))
 
 _lock = Lock()
 _rtf: list[tuple[float, float, float]] = []   # (t_monotonic, diarize_compute_sec, audio_sec)
+_cgroup_prev: "tuple[int, float] | None" = None   # (cpu.usage_usec, wall_monotonic) — for per-container CPU%
 _lag: list[float] = []
 _asr_ms: list[float] = []
 _counters: dict[str, int] = {}
@@ -162,6 +163,47 @@ def _rtf_samples(entries: list[tuple[float, float, float]]) -> list[dict]:
     ]
 
 
+def _cgroup_cpu_pct(prev: tuple[int, float], cur: tuple[int, float], ncpus: int) -> float:
+    """CPU% of TOTAL capacity (all cores, like psutil) from two cgroup-v2 `cpu.stat` samples.
+    prev/cur = (usage_usec cumulative, wall_monotonic_sec). Δcpu-time ÷ (Δwall × ncpus). Pure →
+    unit-testable. Degenerate (Δwall<=0, ncpus<=0) → 0; clamped 0–100."""
+    d_usage = cur[0] - prev[0]                     # microseconds of CPU time consumed
+    d_wall = (cur[1] - prev[1]) * 1_000_000.0      # microseconds of wall time elapsed
+    if d_wall <= 0 or ncpus <= 0:
+        return 0.0
+    return max(0.0, min(100.0, (d_usage / (d_wall * ncpus)) * 100.0))
+
+
+def _read_cgroup() -> "tuple[int, int] | None":
+    """(cpu.usage_usec, memory.current bytes) from cgroup v2. None off cgroup-v2 (dev/macOS) → sampler no-ops."""
+    try:
+        with open("/sys/fs/cgroup/cpu.stat") as fh:
+            usage = next(int(line.split()[1]) for line in fh if line.startswith("usage_usec"))
+        with open("/sys/fs/cgroup/memory.current") as fh:
+            mem = int(fh.read().strip())
+        return usage, mem
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+
+
+def _container_samples(source: str = "cvm:capture-diart") -> list[dict]:
+    """This CONTAINER's own cgroup CPU% + RAM — isolates diart from the whole-CVM psutil number
+    (`cvm:conclave.*`) so per-service resource use is visible (scaling analysis). Guarded: no-op off
+    cgroup-v2. First call emits only ram_mb (CPU% needs a prior sample for the delta)."""
+    global _cgroup_prev
+    cur = _read_cgroup()
+    if cur is None:
+        return []
+    usage, mem = cur
+    wall = time.monotonic()
+    out = [{"kind": "sample", "source": source, "metric": "ram_mb", "value": mem / 1_048_576.0}]
+    if _cgroup_prev is not None:
+        cpu = _cgroup_cpu_pct(_cgroup_prev, (usage, wall), os.cpu_count() or 1)
+        out.append({"kind": "sample", "source": source, "metric": "cpu_pct", "value": cpu})
+    _cgroup_prev = (usage, wall)
+    return out
+
+
 def _drain_window() -> list[dict]:
     """Snapshot the aggregation window. lag/asr/counters reset per-flush (responsive); rtf is a ROLLING
     RTF_WINDOW_SEC window (pruned by age, NOT cleared) so it stays smooth. Returns wire-shaped messages."""
@@ -186,6 +228,9 @@ def _drain_window() -> list[dict]:
         msgs.append({"kind": "sample", "source": "asr", "metric": "latency_p95_ms", "value": _pctl(asr, 95)})
     for name, n in counters.items():
         msgs.append({"kind": "sample", "source": "diart", "metric": name, "value": float(n)})
+    # Per-container resource use (this diart container's own cgroup) — isolates diart from the whole-CVM
+    # psutil number so scaling analysis can see "how much is diart vs conclave/infra". No-op off cgroup-v2.
+    msgs.extend(_container_samples())
     # Track 0: stamp the per-policy/run context onto every sample that lacks its own dims (so a sweep
     # cell's curve is attributable). An already-tagged sample keeps its own dims (no cross-run leakage).
     if _ctx:
