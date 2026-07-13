@@ -138,12 +138,43 @@ class DiartDiarizer(StreamingDiarizer):
         # here instead of pyannote's silent None → diart's None.to(device) crash on first feed.
         self._require_loaded("segmentation", seg)
         self._require_loaded("embedding", emb)
+        # Axis B (DIART-LIVE-ENGINE-ABLATIONS): CAPTURE_DIART_EMBED_QUANT=dynamic wraps the loaded
+        # embedder's torch module in PyTorch dynamic int8 (Linear-only). ~no speedup on this Conv-heavy
+        # ResNet — this path exists purely as a cheap, platform-independent DER read on "does int8 wreck
+        # accuracy?" before investing in the ONNX Conv-quant (Axis C). Live diart is a preview (TD
+        # post-pass is authoritative), so a small DER drift is acceptable. Off by default (fp32).
+        if os.environ.get("CAPTURE_DIART_EMBED_QUANT", "").lower() == "dynamic":
+            self._quantize_embedder_dynamic(emb)
         cfg = SpeakerDiarizationConfig(
             segmentation=seg, embedding=emb,
             step=self._step, latency=self._latency,
             device=torch.device("cpu"),
         )
         return SpeakerDiarization(cfg)
+
+    @staticmethod
+    def _quantize_embedder_dynamic(emb) -> None:
+        """Apply PyTorch dynamic int8 quantization (Linear layers only) to diart's loaded embedding
+        model IN PLACE. diart's ``EmbeddingModel`` calls ``self.model(...)`` on the underlying torch
+        module, so replacing ``emb.model`` with its quantized copy is transparent to the pipeline.
+        Dynamic quant needs no calibration data and only touches ``nn.Linear`` → weights become int8,
+        activations quantized per-batch at runtime. Raises if the module isn't loaded (caller loads
+        eagerly via ``_require_loaded`` first)."""
+        import torch
+        import torch.nn as nn
+
+        module = getattr(emb, "model", None)
+        if module is None:
+            raise RuntimeError("cannot quantize: embedding model not loaded")
+        # A quantized backend must be active before int8 prepack, else `quantize_dynamic` dies with
+        # "Didn't find engine for operation quantized::linear_prepack NoQEngine". Pick the first
+        # supported engine: fbgemm on x86 (the tdx.large prod CVM), qnnpack on arm64 (dev Mac).
+        supported = list(getattr(torch.backends.quantized, "supported_engines", []))
+        for eng in ("fbgemm", "qnnpack"):
+            if eng in supported:
+                torch.backends.quantized.engine = eng
+                break
+        emb.model = torch.quantization.quantize_dynamic(module, {nn.Linear}, dtype=torch.qint8)
 
     def _build_stream(self):
         import rx
