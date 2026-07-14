@@ -558,3 +558,50 @@ def test_short_clip_single_pass_with_autochunk_on(monkeypatch):
     d.feed(_chunk(4.0), SR)                       # 4 s: > 2 s autochunk window, but < 10 s cap
     d.finish()
     assert d._pipeline.calls == 1                # single pass — cap not crossed, so no chunking
+
+
+# ── _localize_wavlm_src: hub portability (the actual basename-rewrite, was untested) ──────────────
+# DiariZen reads <hub>/config.toml and torch.loads model.args.wavlm_src verbatim, so a bare basename
+# shipped in the hub MUST be resolved to an absolute hub-local path before load — on ANY machine.
+
+def _write_cfg(hub, wavlm_src_line):
+    from pathlib import Path
+    Path(hub).mkdir(parents=True, exist_ok=True)
+    cfg = Path(hub) / "config.toml"
+    cfg.write_text(f'[model.args]\n{wavlm_src_line}\nattention_in = 256\n')
+    return cfg
+
+
+def test_localize_wavlm_src_rewrites_bare_basename_to_hub_local(tmp_path):
+    from pathlib import Path
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    cfg = _write_cfg(hub, 'wavlm_src = "WavLM-Base+.pt"')     # bare filename as shipped
+    _localize_wavlm_src(hub)
+    expected = str(hub / "WavLM-Base+.pt")                    # resolved against THIS hub dir
+    text = cfg.read_text()
+    assert f'wavlm_src = "{expected}"' in text, text          # rewritten to absolute hub-local path
+    assert "attention_in = 256" in text                       # rest of the config untouched
+
+
+def test_localize_wavlm_src_is_idempotent(tmp_path):
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    cfg = _write_cfg(hub, 'wavlm_src = "WavLM-Base+.pt"')
+    _localize_wavlm_src(hub)                                   # 1st: rewrite to absolute
+    after_first = cfg.read_text()
+    _localize_wavlm_src(hub)                                   # 2nd: already hub-local → no-op
+    assert cfg.read_text() == after_first                     # not rewritten again (read-only-safe)
+
+
+def test_localize_wavlm_src_noop_when_missing_or_no_key(tmp_path):
+    from pathlib import Path
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    hub.mkdir()
+    _localize_wavlm_src(hub)                                   # no config.toml → no raise, no file
+    assert not (hub / "config.toml").exists()
+    cfg = hub / "config.toml"
+    cfg.write_text('[model.args]\nattention_in = 256\n')       # config without wavlm_src
+    _localize_wavlm_src(hub)
+    assert cfg.read_text() == '[model.args]\nattention_in = 256\n'   # left untouched
