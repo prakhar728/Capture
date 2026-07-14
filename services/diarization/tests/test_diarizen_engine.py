@@ -6,6 +6,7 @@ conformance, the batch feed() shape, the guards, and the lazy seam are all testa
 the diarizen venv. The real diarize (model load + decode) is exercised by the gated e2e test
 (tests/test_diarize_diarizen_api.py).
 """
+import os
 import sys
 
 import numpy as np
@@ -411,6 +412,112 @@ def test_batch_zero_leaves_pipeline_default(monkeypatch):
     assert pipe.segmentation_batch_size is None
 
 
+# ── local-hub load branch: a local model dir constructs the pipeline DIRECTLY ──
+
+
+class _CtorPipe:
+    """Pipeline stand-in that _load() builds via the DIRECT constructor (local-hub branch).
+
+    .to() returns self; batch attrs present so the (batch>0) tail is harmless."""
+
+    def __init__(self):
+        self.embedding_batch_size = None
+        self.segmentation_batch_size = None
+
+    def to(self, _device):
+        return self
+
+
+class _RecordingPipelineClass:
+    """Fake DiariZenPipeline that is BOTH callable as a constructor AND exposes from_pretrained,
+    recording which entry point _load() used so the test can assert the local-hub branch."""
+
+    def __init__(self, pipe):
+        self._pipe = pipe
+        self.ctor_calls = []
+        self.from_pretrained_calls = []
+
+    def __call__(self, **kwargs):                 # direct constructor path
+        self.ctor_calls.append(kwargs)
+        return self._pipe
+
+    def from_pretrained(self, name):              # HF-id path (must NOT be used here)
+        self.from_pretrained_calls.append(name)
+        return self._pipe
+
+
+def _fake_localhub_stack(monkeypatch, pipeline_cls):
+    """Inject fake torch + diarizen modules whose DiariZenPipeline is `pipeline_cls`."""
+    import types
+
+    torch_mod = types.ModuleType("torch")
+    torch_mod.cuda = types.SimpleNamespace(is_available=lambda: False)
+    torch_mod.device = lambda spec: spec
+    monkeypatch.setitem(sys.modules, "torch", torch_mod)
+
+    inference = types.ModuleType("diarizen.pipelines.inference")
+    inference.DiariZenPipeline = pipeline_cls
+    pipelines = types.ModuleType("diarizen.pipelines")
+    pipelines.inference = inference
+    diarizen = types.ModuleType("diarizen")
+    diarizen.pipelines = pipelines
+    monkeypatch.setitem(sys.modules, "diarizen", diarizen)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines", pipelines)
+    monkeypatch.setitem(sys.modules, "diarizen.pipelines.inference", inference)
+
+
+def test_localhub_dir_builds_pipeline_via_constructor(monkeypatch):
+    # A local model DIR must construct DiariZenPipeline(diarizen_hub=<Path>, embedding_model=<bin>)
+    # directly — NOT via from_pretrained (which would try an HF snapshot_download of the id).
+    from pathlib import Path
+
+    from diarization import config
+
+    pipe = _CtorPipe()
+    cls = _RecordingPipelineClass(pipe)
+    _fake_localhub_stack(monkeypatch, cls)
+    monkeypatch.setattr(config, "DIARIZEN_DEVICE", "cpu")
+    monkeypatch.setattr(config, "DIARIZEN_BATCH", 0)
+
+    model_dir = "/nonexistent/local/diarizen-hub"          # need not exist on disk
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == model_dir)
+    wesp = "/home/x/.cache/huggingface/hub/models--pyannote--wespeaker-voxceleb-resnet34-LM/snapshots/abc/pytorch_model.bin"
+    import glob as _glob
+    monkeypatch.setattr(_glob, "glob", lambda _pat: [wesp])
+
+    loaded = DiariZenDiarizer(model=model_dir)._load()
+
+    assert loaded is pipe
+    assert cls.from_pretrained_calls == []                 # local hub → NEVER from_pretrained
+    assert len(cls.ctor_calls) == 1                        # built by the direct constructor
+    kwargs = cls.ctor_calls[0]
+    assert kwargs["diarizen_hub"] == Path(model_dir)       # hub passed as a Path of the model dir
+    assert kwargs["embedding_model"] == wesp               # first globbed wespeaker .bin
+
+
+def test_localhub_missing_wespeaker_raises_and_builds_nothing(monkeypatch):
+    # Local hub dir but the wespeaker embedder is NOT cached (empty glob) → RuntimeError,
+    # and no pipeline is constructed by either entry point.
+    from diarization import config
+
+    pipe = _CtorPipe()
+    cls = _RecordingPipelineClass(pipe)
+    _fake_localhub_stack(monkeypatch, cls)
+    monkeypatch.setattr(config, "DIARIZEN_DEVICE", "cpu")
+    monkeypatch.setattr(config, "DIARIZEN_BATCH", 0)
+
+    model_dir = "/nonexistent/local/diarizen-hub"
+    monkeypatch.setattr(os.path, "isdir", lambda p: p == model_dir)
+    import glob as _glob
+    monkeypatch.setattr(_glob, "glob", lambda _pat: [])    # embedder not cached
+
+    with pytest.raises(RuntimeError, match="wespeaker"):
+        DiariZenDiarizer(model=model_dir)._load()
+
+    assert cls.ctor_calls == []                            # nothing constructed
+    assert cls.from_pretrained_calls == []
+
+
 # ── long-meeting auto-chunk: an over-cap single-pass clip windows instead of refusing ──
 
 
@@ -451,3 +558,50 @@ def test_short_clip_single_pass_with_autochunk_on(monkeypatch):
     d.feed(_chunk(4.0), SR)                       # 4 s: > 2 s autochunk window, but < 10 s cap
     d.finish()
     assert d._pipeline.calls == 1                # single pass — cap not crossed, so no chunking
+
+
+# ── _localize_wavlm_src: hub portability (the actual basename-rewrite, was untested) ──────────────
+# DiariZen reads <hub>/config.toml and torch.loads model.args.wavlm_src verbatim, so a bare basename
+# shipped in the hub MUST be resolved to an absolute hub-local path before load — on ANY machine.
+
+def _write_cfg(hub, wavlm_src_line):
+    from pathlib import Path
+    Path(hub).mkdir(parents=True, exist_ok=True)
+    cfg = Path(hub) / "config.toml"
+    cfg.write_text(f'[model.args]\n{wavlm_src_line}\nattention_in = 256\n')
+    return cfg
+
+
+def test_localize_wavlm_src_rewrites_bare_basename_to_hub_local(tmp_path):
+    from pathlib import Path
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    cfg = _write_cfg(hub, 'wavlm_src = "WavLM-Base+.pt"')     # bare filename as shipped
+    _localize_wavlm_src(hub)
+    expected = str(hub / "WavLM-Base+.pt")                    # resolved against THIS hub dir
+    text = cfg.read_text()
+    assert f'wavlm_src = "{expected}"' in text, text          # rewritten to absolute hub-local path
+    assert "attention_in = 256" in text                       # rest of the config untouched
+
+
+def test_localize_wavlm_src_is_idempotent(tmp_path):
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    cfg = _write_cfg(hub, 'wavlm_src = "WavLM-Base+.pt"')
+    _localize_wavlm_src(hub)                                   # 1st: rewrite to absolute
+    after_first = cfg.read_text()
+    _localize_wavlm_src(hub)                                   # 2nd: already hub-local → no-op
+    assert cfg.read_text() == after_first                     # not rewritten again (read-only-safe)
+
+
+def test_localize_wavlm_src_noop_when_missing_or_no_key(tmp_path):
+    from pathlib import Path
+    from diarization.diarizen_engine import _localize_wavlm_src
+    hub = tmp_path / "our-hub"
+    hub.mkdir()
+    _localize_wavlm_src(hub)                                   # no config.toml → no raise, no file
+    assert not (hub / "config.toml").exists()
+    cfg = hub / "config.toml"
+    cfg.write_text('[model.args]\nattention_in = 256\n')       # config without wavlm_src
+    _localize_wavlm_src(hub)
+    assert cfg.read_text() == '[model.args]\nattention_in = 256\n'   # left untouched

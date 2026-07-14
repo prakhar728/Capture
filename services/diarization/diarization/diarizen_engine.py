@@ -27,21 +27,50 @@ clip; local_speaker is just a stitched g* label, which downstream identity resol
 from __future__ import annotations
 
 import os
+import re
 import tempfile
 import wave
+from pathlib import Path
 
 import numpy as np
 
 from diarization import config
 from .base import Segment, StreamingDiarizer
 
-DIARIZEN_MODEL = "BUT-FIT/diarizen-wavlm-large-s80-md"
+DIARIZEN_MODEL = config.DIARIZEN_MODEL
 
 _UNSET = object()  # "embedder not provided" sentinel — distinct from an explicit None (= disabled)
 
 
 class ClipTooLongError(RuntimeError):
     """Accumulated audio would exceed the engine's clip cap — rejected before the model loads."""
+
+
+_WAVLM_SRC_RE = re.compile(r'^(\s*wavlm_src\s*=\s*)"([^"]*)"', re.M)
+
+
+def _localize_wavlm_src(hub: Path) -> None:
+    """Make a local hub machine-portable by resolving its config.toml `wavlm_src` against the hub dir.
+
+    DiariZen reads <hub>/config.toml itself (toml.load) and passes model.args.wavlm_src straight into
+    the WavLM `torch.load` — so an ABSOLUTE path baked in when the hub was packaged (a specific box)
+    breaks the moment the hub is copied to another machine. The hub ships with a BARE filename
+    (wavlm_src = "WavLM-Base+.pt"); here we resolve that basename against the hub dir and write the
+    absolute path back just before load. Idempotent: a no-op once wavlm_src already points at the
+    hub-local file, so a correctly-baked (or read-only) hub is never rewritten. Missing/parse-less
+    config is left untouched — DiariZen surfaces the real error.
+    """
+    cfg = hub / "config.toml"
+    if not cfg.is_file():
+        return
+    text = cfg.read_text()
+    m = _WAVLM_SRC_RE.search(text)
+    if not m:
+        return
+    target = str(hub / Path(m.group(2)).name)   # resolve the basename against THIS hub dir
+    if m.group(2) == target:
+        return                                   # already hub-local — nothing to write
+    cfg.write_text(text[:m.start()] + f'{m.group(1)}"{target}"' + text[m.end():])
 
 
 def _window_bounds(n_samples: int, chunk_samples: int) -> list[tuple[int, int]]:
@@ -152,7 +181,20 @@ class DiariZenDiarizer(StreamingDiarizer):
             from diarizen.pipelines.inference import DiariZenPipeline
         except ImportError:
             from diarizen import DiariZenPipeline  # type: ignore
-        pipeline = DiariZenPipeline.from_pretrained(self._model_name)
+        # A LOCAL hub dir (our own trained model) can't go through from_pretrained (it does an HF
+        # snapshot_download of the id) — construct the pipeline directly, resolving the fixed wespeaker
+        # embedder from the local HF cache. An HF repo id still takes the from_pretrained path.
+        if os.path.isdir(self._model_name):
+            import glob
+            hub = Path(self._model_name)
+            _localize_wavlm_src(hub)   # portability: resolve wavlm_src against the hub dir (any machine)
+            _wesp = sorted(glob.glob(os.path.expanduser(
+                "~/.cache/huggingface/hub/models--pyannote--wespeaker-voxceleb-resnet34-LM/snapshots/*/pytorch_model.bin")))
+            if not _wesp:
+                raise RuntimeError("wespeaker embedder not cached (need pyannote/wespeaker-voxceleb-resnet34-LM)")
+            pipeline = DiariZenPipeline(diarizen_hub=hub, embedding_model=_wesp[0])
+        else:
+            pipeline = DiariZenPipeline.from_pretrained(self._model_name)
         # pyannote pipelines default to CPU — move to the GPU explicitly, else even a CUDA-enabled
         # torch runs the WavLM/VBx passes on CPU. "auto" only goes to cuda when a card is visible,
         # so the CPU image is unaffected (falls to cpu).

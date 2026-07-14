@@ -146,8 +146,9 @@ def test_decoupled_path_matches_coupled_output_and_slices():
     audio = np.concatenate([_ramp(1.0, 0.1), _ramp(1.0, 0.9)])   # span0 = 0.1s, span1 = 0.9s
     segs = [s.transcribe_and_publish(sp) for sp in s.feed_audio(audio)]
     assert [seg["speaker"] for seg in segs] == ["s0", "s1"]
-    # each span was handed its OWN slice of the growing buffer
-    assert np.allclose(asr.calls[0], 0.1) and np.allclose(asr.calls[1], 0.9)
+    # each span was handed its OWN slice of the growing buffer. The recording is now staged as int16 PCM
+    # on disk, so allow up to one int16 quantum (1/32768) of round-trip error (lossless for real int16 audio).
+    assert np.allclose(asr.calls[0], 0.1, atol=1 / 32768) and np.allclose(asr.calls[1], 0.9, atol=1 / 32768)
 
 
 def test_finish_diarize_returns_trailing_spans_without_asr():

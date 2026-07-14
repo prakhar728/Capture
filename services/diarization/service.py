@@ -33,7 +33,7 @@ import logging
 import os
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 from fastapi import Depends, FastAPI, Form, Header, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
@@ -41,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 
 from diarization import config
+from diarization import metrics
 from diarization.asr import NearWhisperTranscriber
 from diarization.audio import AudioDecodeError, decode_to_mono
 from diarization.diarize_only import segment_dict
@@ -353,6 +354,7 @@ class _LiveInPerson:
     gen: int = 0                       # bumped each (re)connect; for logging/debug of resumes
     detached_at: float | None = None   # time.monotonic() when the socket dropped; None while connected
     finalizing: bool = False
+    started_at: float = field(default_factory=time.monotonic)  # first-connect wall time (session duration)
 
 
 _SESSIONS: dict[str, _LiveInPerson] = {}
@@ -379,6 +381,17 @@ async def _finalize_inperson(uid: str, live: _LiveInPerson, *, already_flushed: 
         await _notify_meeting_completed(uid, live.workspace, live.store)
         trigger_postpass(rec, live.workspace, live.sr)
     finally:
+        # Operator cockpit: total live session wall-duration (first connect → finalize).
+        try:
+            metrics.sample("diart", "session_duration_sec", time.monotonic() - live.started_at)
+        except Exception:  # noqa: BLE001
+            pass
+        # Delete the ephemeral on-disk recording — the post-pass + upload already hold `rec` in RAM, so the
+        # file is no longer needed. Runs regardless of the user's save choice (the consented copy is separate).
+        try:
+            session.cleanup_recording()
+        except Exception:  # noqa: BLE001 — cleanup must never mask the finalize outcome
+            pass
         async with _SESSIONS_LOCK:
             if _SESSIONS.get(uid) is live:
                 _SESSIONS.pop(uid, None)
@@ -454,12 +467,15 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     # (same diarizer state + audio buffer) so the recording continues seamlessly, and cancel its pending
     # grace-finalize. Otherwise start a fresh session.
     _ensure_reaper()   # background grace reaper (idempotent) — finalizes held sessions that never reconnect
+    metrics.ensure_flusher()  # operator cockpit: periodic metrics flush (idempotent, no-op without Redis)
+    metrics.set_context(os.environ.get("CAPTURE_POLICY"), os.environ.get("CAPTURE_RUN_ID"))  # Track 0: tag samples by policy/run
     async with _SESSIONS_LOCK:
         held = _SESSIONS.get(uid)
         if held is not None and not held.finalizing:
             held.gen += 1
             held.detached_at = None            # we're live again → cancel the pending reaper grace
             live, resumed = held, True
+            metrics.incr("ws_reconnects")
         else:
             live, resumed = None, False
     if resumed:
@@ -467,7 +483,9 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         log.info("in-person RESUME [uid=%s] (gen=%d)", uid, my_gen)
     else:
         try:
+            _cs = time.monotonic()
             diarizer = build_diarizer()
+            metrics.sample("diart", "cold_start_ms", (time.monotonic() - _cs) * 1000.0)
         except DiarizerUnavailable:
             await ws.close(code=1011)
             return
@@ -560,7 +578,17 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             try:
                 if chunk is None:
                     return
-                for span in await run_in_threadpool(session.diarize_only, chunk):
+                # Operator cockpit (cheap in-memory notes): lag = buffered audio still awaiting
+                # diarize (grows at RTF>1); RTF = diarize wall-time / chunk audio-seconds.
+                chunk_sec = len(chunk) / sr if sr else 0.0
+                metrics.note_lag(audio_q.qsize() * chunk_sec)
+                _t0 = time.monotonic()
+                spans = await run_in_threadpool(session.diarize_only, chunk)
+                if chunk_sec > 0:
+                    # pass compute-time + audio-seconds separately; RTF is duration-weighted at flush
+                    # (immune to the frame-vs-step size — the old (…/chunk_sec) 2× over-reported).
+                    metrics.note_rtf(time.monotonic() - _t0, chunk_sec)
+                for span in spans:
                     _enqueue(span)
             finally:
                 audio_q.task_done()
@@ -603,8 +631,13 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             if _SESSIONS.get(uid) is live and not live.finalizing:
                 if cancelled:
                     _SESSIONS.pop(uid, None)
+                    try:
+                        live.session.cleanup_recording()   # 4001 discard → delete the ephemeral recording now
+                    except Exception:  # noqa: BLE001 — never let cleanup crash the uninterruptible teardown
+                        pass
                 else:
                     live.detached_at = time.monotonic()
+                    metrics.incr("ws_drops")
 
     if cancelled:
         log.info("in-person stream canceled by client [uid=%s] — skipping finalize", uid)

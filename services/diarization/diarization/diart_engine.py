@@ -78,11 +78,49 @@ class DiartDiarizer(StreamingDiarizer):
 
     # ── model loading (lazy: importing this module must not require torch) ──
 
+    def _offline_effective(self) -> bool:
+        """Effective offline mode. ``CAPTURE_DIART_OFFLINE`` is the master switch:
+
+        - ``"0"`` → **ONLINE**: do not force offline; resolve models over the network with ``HF_TOKEN``.
+          Required for the current diart image, which has **no complete baked pyannote cache** (only
+          ``pytorch_model.bin``, not the snapshot/config), so offline finds nothing
+          (``LocalEntryNotFoundError``). The live ``capture-diart`` service has always loaded online.
+        - unset / ``"1"`` (default) → honor the constructor's ``offline`` flag (``True`` by default =
+          the no-egress prod posture: load from a baked cache).
+        """
+        if os.environ.get("CAPTURE_DIART_OFFLINE", "1") == "0":
+            return False
+        return self._offline
+
+    def _enforce_offline_env(self) -> None:
+        """Force HF offline (``HF_HUB_OFFLINE``/``TRANSFORMERS_OFFLINE=1``) so diart's models load from
+        the BAKED HF cache with no network egress or HF token — the privacy guarantee in this module's
+        docstring. Must HARD-SET, not ``setdefault``: ``deploy/Dockerfile.diart`` pre-sets
+        ``HF_HUB_OFFLINE=0``, which silently DEFEATED the old setdefault → offline never engaged →
+        pyannote resolved the gated ``pyannote/segmentation-3.0`` ONLINE and (missing egress/token) hit
+        pyannote's swallow-and-return-``None``, surfacing later as diart's cryptic ``'NoneType' object
+        has no attribute 'to'``. Gated by ``_offline_effective`` so ``CAPTURE_DIART_OFFLINE=0`` leaves
+        the env untouched → online resolution with ``HF_TOKEN`` (the sweep + the live service path)."""
+        if self._offline_effective():
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+    @staticmethod
+    def _require_loaded(name: str, model) -> None:
+        """Force diart's lazy load NOW and fail fast with an actionable error. diart loads a model on
+        first ``.to()``/call, and pyannote's ``Model.from_pretrained`` returns ``None`` (rather than
+        raising) when the model can't be resolved — so a bad load otherwise only explodes deep inside
+        diart as ``None.to(device)``. Loading here also warms the pipeline like the live service."""
+        model.load()
+        if getattr(model, "model", None) is None:
+            raise RuntimeError(
+                f"diart {name} model failed to load (HF_HUB_OFFLINE={os.environ.get('HF_HUB_OFFLINE')}): "
+                "not in the baked HF cache and not fetchable (missing HF_TOKEN/egress, or gated-repo "
+                "terms not accepted). Bake the model into the image, or provide HF_TOKEN + egress."
+            )
+
     def _build_pipeline(self):
-        if self._offline:
-            # no network egress at runtime — models come from local HF cache / baked dir
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        self._enforce_offline_env()
         import torch
         # #29a: CPU diarization is thread-bound. Pin torch's intra-op threads to the OMP budget
         # (compose sets OMP_NUM_THREADS=4 = the CVM's 4 vCPUs); torch's default can otherwise
@@ -96,6 +134,10 @@ class DiartDiarizer(StreamingDiarizer):
 
         seg = dm.SegmentationModel.from_pretrained(self._segmentation, use_hf_token=self._hf_token)
         emb = dm.EmbeddingModel.from_pretrained(self._embedding, use_hf_token=self._hf_token)
+        # Load eagerly (offline, from the baked cache) so a resolution failure raises a clear error
+        # here instead of pyannote's silent None → diart's None.to(device) crash on first feed.
+        self._require_loaded("segmentation", seg)
+        self._require_loaded("embedding", emb)
         cfg = SpeakerDiarizationConfig(
             segmentation=seg, embedding=emb,
             step=self._step, latency=self._latency,

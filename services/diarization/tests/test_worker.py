@@ -58,7 +58,7 @@ def test_worker_processes_job_and_posts_identity_free_result(r):
         fetched["ref"] = ref
         return b"RIFFfakeaudio"
 
-    def fake_post(url, job_id, segments, authoritative):
+    def fake_post(url, job_id, segments, authoritative, *rest):  # *rest = elapsed, timings (POSTPASS-TIMING-WATERFALL)
         posted.update({"url": url, "job_id": job_id, "segments": segments, "authoritative": authoritative})
 
     job_id = _submit(r)
@@ -98,7 +98,7 @@ def test_worker_durability_reclaim_completes_after_crash(r):
     completes the job. Processed once-to-success, never lost."""
     posted = {}
 
-    def fake_post(url, job_id, segments, authoritative):
+    def fake_post(url, job_id, segments, authoritative, *rest):  # *rest = elapsed, timings (POSTPASS-TIMING-WATERFALL)
         posted["job_id"] = job_id
 
     job_id = _submit(r)

@@ -35,6 +35,12 @@ TARGET_SAMPLE_RATE = 16_000  # all internal processing is 16 kHz mono
 
 # --- linker embedder (ephemeral cross-window CAM++; NOT identity, NOT a store) ---
 MODELS_DIR = Path(os.environ.get("CAPTURE_MODELS_DIR", str(Path(__file__).resolve().parent.parent / "models")))
+
+# In-person recording is streamed to an EPHEMERAL file on the CVM's ENCRYPTED disk (not buffered in RAM) —
+# staged for the meeting-end Conclave upload + DiariZen post-pass, then DELETED at finalize. This is NOT the
+# user's saved copy (that's the separate consented Conclave #30 path). In prod this must point at a real
+# encrypted-volume path (e.g. /app/recordings), NOT tmpfs. Default = a local dir for dev/tests.
+RECORDING_DIR = os.environ.get("CAPTURE_RECORDING_DIR", str(Path(__file__).resolve().parent.parent / "recordings"))
 ID_EMBEDDING_MODEL = os.environ.get("CAPTURE_LINK_EMBED", "campplus")
 ID_EMBEDDER_PATH = MODELS_DIR / f"{ID_EMBEDDING_MODEL}.onnx"
 ID_EMBEDDING_DIM = int(os.environ.get("CAPTURE_LINK_EMBED_DIM", "512"))
@@ -57,6 +63,12 @@ SCORE_BETA = float(os.environ.get("CAPTURE_SCORE_BETA", "-7.67"))
 # Each engine pins an incompatible torch, so each lives in its OWN venv; the import stays lazy.
 DIARIZATION_ENGINE = os.environ.get("CAPTURE_DIARIZER", "diart")  # diart | diarizen | remote
 
+# --- diart live tuning knobs (Track 0 policy surface; swept by Track C) ---
+DIART_STEP = float(os.environ.get("CAPTURE_DIART_STEP", "0.5"))       # diart sliding-window hop
+DIART_LATENCY = float(os.environ.get("CAPTURE_DIART_LATENCY", "0.5")) # must satisfy step<=latency<=5.0
+DIART_SEGMENTATION = os.environ.get("CAPTURE_DIART_SEGMENTATION", "pyannote/segmentation-3.0")
+DIART_EMBEDDING = os.environ.get("CAPTURE_DIART_EMBEDDING", "pyannote/wespeaker-voxceleb-resnet34-LM")
+
 # --- remote engine (the live→post handoff target, or a torch-free caller) ---
 DIARIZER_REMOTE_URL = os.environ.get("CAPTURE_DIARIZER_URL", "")
 DIARIZER_REMOTE_TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
@@ -69,6 +81,7 @@ DIARIZE_AUTOCHUNK_SEC = float(os.environ.get("CAPTURE_DIARIZE_AUTOCHUNK_SEC", "9
 DIARIZE_LINK_THRESH = float(os.environ.get("CAPTURE_DIARIZE_LINK_THRESH", str(MATCH_ACCEPT)))  # cross-window stitch floor
 DIARIZEN_DEVICE = os.environ.get("CAPTURE_DIARIZEN_DEVICE", "auto")                      # auto | cpu | cuda
 DIARIZEN_BATCH = int(os.environ.get("CAPTURE_DIARIZEN_BATCH", "1"))                      # per-stream VRAM lever (1 ≈ 0.67 GB)
+DIARIZEN_MODEL = os.environ.get("CAPTURE_DIARIZEN_MODEL", "BUT-FIT/diarizen-wavlm-large-s80-md")  # Track A's swap seam
 
 # --- meeting-end handoff (live deployment → authoritative post deployment) ---
 POSTPASS_URL = os.environ.get("CAPTURE_POSTPASS_URL", "")        # where the live box POSTs the recording

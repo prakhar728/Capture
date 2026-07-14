@@ -21,3 +21,9 @@ browser-data/
 
 # OS
 .DS_Store
+
+# local diart runtime env (holds secrets — never commit)
+.env.diart
+
+# Axis C: regenerable ONNX embedder exports (26MB, rebuilt by tools/export_embed_onnx.py)
+services/diarization/artifacts/
