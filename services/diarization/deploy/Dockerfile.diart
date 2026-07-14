@@ -41,15 +41,24 @@ COPY models/campplus.onnx ./models/campplus.onnx
 # stage. (The int8 ablation itself was archived to tag `ablation/diart-int8-2026-07-13` and pruned; see
 # task-plan/p0-diarization/OBSERVATIONS-track-C.md.) Tests/fixtures were never baked either.
 
-# bake the diart models: gated pyannote/segmentation-3.0 (HF secret + terms accepted) + ungated wespeaker.
+# bake the FULL model snapshots (A1) so the runtime loads OFFLINE with ZERO HuggingFace calls at cold-start:
+# gated pyannote/segmentation-3.0 (HF secret + terms accepted) + ungated wespeaker. Use snapshot_download
+# (NOT single-file hf_hub_download) so config.yaml + every referenced file is cached — required for
+# HF_HUB_OFFLINE=1 to resolve `from_pretrained`. HF_HUB_DISABLE_XET=1 during the build sidesteps HF's Xet
+# CDN 403'ing the pre-signed weight URLs (the failure that broke the OFFLINE=0 image live on prod5).
 RUN --mount=type=secret,id=hf_token \
-    HF_TOKEN="$(cat /run/secrets/hf_token)" python -c "\
-from huggingface_hub import hf_hub_download; \
-hf_hub_download('pyannote/segmentation-3.0','pytorch_model.bin'); \
-hf_hub_download('pyannote/wespeaker-voxceleb-resnet34-LM','pytorch_model.bin')"
+    HF_TOKEN="$(cat /run/secrets/hf_token)" HF_HUB_DISABLE_XET=1 python -c "\
+from huggingface_hub import snapshot_download; \
+snapshot_download('pyannote/segmentation-3.0'); \
+snapshot_download('pyannote/wespeaker-voxceleb-resnet34-LM')"
 
+# A1: OFFLINE by default — the full snapshots are baked above, so the runtime never touches HF (no cold-start
+# HF dependency, no Xet 403). Deploys MAY still override CAPTURE_DIART_OFFLINE, but the safe default is fully
+# offline. HF_HUB_OFFLINE=1 makes `from_pretrained` load straight from the baked cache even if a flag slips.
 ENV CAPTURE_DIARIZER=diart \
-    HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0 \
+    CAPTURE_DIART_OFFLINE=1 \
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 \
+    PYANNOTE_CACHE=/root/.cache/huggingface/hub \
     OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 TOKENIZERS_PARALLELISM=false \
     PYTHONPATH=/app
 EXPOSE 8086

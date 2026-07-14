@@ -104,6 +104,16 @@ class DiartDiarizer(StreamingDiarizer):
         if self._offline_effective():
             os.environ["HF_HUB_OFFLINE"] = "1"
             os.environ["TRANSFORMERS_OFFLINE"] = "1"
+            # pyannote's from_pretrained reads its OWN PYANNOTE_CACHE (default ~/.cache/torch/pyannote),
+            # NOT the HF hub cache where the snapshot is baked — point it at the HF cache so the baked
+            # models resolve offline (else LocalEntryNotFound despite the file being present). The prod
+            # image also sets PYANNOTE_CACHE in the Dockerfile ENV; this is a best-effort belt-and-braces
+            # (skipped where huggingface_hub isn't importable, e.g. the torch-free test venv).
+            try:
+                from huggingface_hub.constants import HF_HUB_CACHE
+                os.environ.setdefault("PYANNOTE_CACHE", HF_HUB_CACHE)
+            except Exception:  # noqa: BLE001 — never let cache wiring block offline enforcement
+                pass
 
     @staticmethod
     def _require_loaded(name: str, model) -> None:
@@ -132,8 +142,12 @@ class DiartDiarizer(StreamingDiarizer):
         from diart import SpeakerDiarization, SpeakerDiarizationConfig
         from diart import models as dm
 
-        seg = dm.SegmentationModel.from_pretrained(self._segmentation, use_hf_token=self._hf_token)
-        emb = dm.EmbeddingModel.from_pretrained(self._embedding, use_hf_token=self._hf_token)
+        # Offline: pass use_hf_token=False (anonymous) so pyannote loads purely from the baked cache and
+        # does NOT attempt a token-gated HEAD (which offline mode blocks → LocalEntryNotFound even when the
+        # file IS cached). Online keeps the real token to fetch + satisfy the gated-repo terms.
+        _tok = False if self._offline_effective() else self._hf_token
+        seg = dm.SegmentationModel.from_pretrained(self._segmentation, use_hf_token=_tok)
+        emb = dm.EmbeddingModel.from_pretrained(self._embedding, use_hf_token=_tok)
         # Load eagerly (offline, from the baked cache) so a resolution failure raises a clear error
         # here instead of pyannote's silent None → diart's None.to(device) crash on first feed.
         self._require_loaded("segmentation", seg)
