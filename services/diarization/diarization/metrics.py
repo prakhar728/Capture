@@ -33,13 +33,26 @@ FLUSH_SEC = float(os.environ.get("CAPTURE_METRICS_FLUSH_SEC", "5"))
 # per-5 s-flush number that jitters with speech density.
 RTF_WINDOW_SEC = float(os.environ.get("CAPTURE_RTF_WINDOW_SEC", "10"))
 
+# rtf_p95/rtf_max need a real tail population: p95 over the 10 s rtf window was
+# ≤10 one-second buckets (i.e. "the worst second of the last ten" — not a p95).
+# The tail window keeps ~60 buckets while `rtf` itself stays the smooth 10 s read.
+TAIL_WINDOW_SEC = float(os.environ.get("CAPTURE_RTF_TAIL_WINDOW_SEC", "60"))
+
 _lock = Lock()
-_rtf: list[tuple[float, float, float]] = []   # (t_monotonic, diarize_compute_sec, audio_sec)
+# All live-pipeline accumulators are keyed by SESSION (the meeting uid): one diart
+# process serves every concurrent WS session, and pooling them made rtf/lag
+# meaningless the moment two people recorded at once. "" = unattributed/global
+# (bench tools, callers that predate sessions) — emitted without a session dim.
+_rtf: dict[str, list[tuple[float, float, float]]] = {}   # sid -> (t_monotonic, compute_sec, audio_sec)
+_lat: dict[str, list[float]] = {}    # sid -> per-chunk arrival→diarized latency (sec)
+_buf: dict[str, list[float]] = {}    # sid -> buffered-audio backlog snapshots (sec)
+_session_ws: dict[str, str] = {}     # sid -> workspace (stamped as workspace_id on the wire)
+_ended: set[str] = set()             # sids to drop AFTER their final drain
 _cgroup_prev: "tuple[int, float] | None" = None   # (cpu.usage_usec, wall_monotonic) — for per-container CPU%
-_lag: list[float] = []
 _asr_ms: list[float] = []
 _counters: dict[str, int] = {}
 _discrete: list[dict] = []  # one-off samples/events already in wire shape
+_gauges: dict[tuple[str, str], "object"] = {}  # (source, metric) -> zero-arg callable, read every flush
 
 _flusher: "asyncio.Task | None" = None
 _client = None
@@ -61,28 +74,77 @@ def enabled() -> bool:
     return bool(config.REDIS_URL)
 
 
-# ── hot-path note functions (O(1), never raise) ──────────────────────────────
+# ── session lifecycle (per-session attribution) ──────────────────────────────
 
-def note_rtf(compute_sec: float, audio_sec: float) -> None:
-    """Record one diarize call's wall-time + the audio it consumed. RTF is computed DURATION-WEIGHTED at
-    flush (Σcompute/Σaudio over the rolling window), NOT per-call — so it's immune to the WS-frame-vs-step
-    size mismatch (no 2× inflation) and to buffering calls (which add ~0 compute AND their audio, so they
-    average in correctly instead of showing up as spurious rtf≈0)."""
+def session_started(session: str, workspace: str | None = None) -> None:
+    """Register a live session so its samples carry dims.session (+ workspace_id)."""
     if not enabled():
         return
     try:
         with _lock:
-            _rtf.append((time.monotonic(), float(compute_sec), float(audio_sec)))
+            _ended.discard(session)
+            if workspace:
+                _session_ws[session] = workspace
     except Exception:  # noqa: BLE001
         pass
 
 
-def note_lag(seconds: float) -> None:
+def session_ended(session: str) -> None:
+    """Mark a session done. Its accumulators survive until the NEXT flush (so the
+    final seconds still emit) and are dropped after — no unbounded growth."""
     if not enabled():
         return
     try:
         with _lock:
-            _lag.append(float(seconds))
+            _ended.add(session)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def register_gauge(source: str, metric: str, fn) -> None:
+    """Register a zero-arg callable sampled at every flush (e.g. live session count).
+    Emitting continuously (not on change) is what lets the dashboard tell '0 sessions'
+    apart from 'diart is down' by sample age."""
+    _gauges[(source, metric)] = fn
+
+
+# ── hot-path note functions (O(1), never raise) ──────────────────────────────
+
+def note_rtf(compute_sec: float, audio_sec: float, session: str = "") -> None:
+    """Record one diarize call's wall-time + the audio it consumed. RTF is computed DURATION-WEIGHTED at
+    flush (Σcompute/Σaudio over the rolling window), NOT per-call — so it's immune to the WS-frame-vs-step
+    size mismatch (no 2× inflation) and to buffering calls (which add ~0 compute AND their audio, so they
+    average in correctly instead of showing up as spurious rtf≈0). Keyed by session."""
+    if not enabled():
+        return
+    try:
+        with _lock:
+            _rtf.setdefault(session, []).append((time.monotonic(), float(compute_sec), float(audio_sec)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def note_chunk_latency(seconds: float, session: str = "") -> None:
+    """One chunk's TRUE lag: WS-arrival → diarize-complete (queue wait + in-flight
+    compute). Emitted as lag_sec (max) / lag_mean_sec per flush. The old lag —
+    qsize×chunk_sec, queued-audio only, reset to 0 on every reconnect — undercounted;
+    that backlog proxy still exists as `buffered_audio_sec` via note_buffered."""
+    if not enabled():
+        return
+    try:
+        with _lock:
+            _lat.setdefault(session, []).append(float(seconds))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def note_buffered(seconds: float, session: str = "") -> None:
+    """Seconds of audio sitting in the queue awaiting diarize (the backlog proxy)."""
+    if not enabled():
+        return
+    try:
+        with _lock:
+            _buf.setdefault(session, []).append(float(seconds))
     except Exception:  # noqa: BLE001
         pass
 
@@ -119,12 +181,23 @@ def sample(source: str, metric: str, value: float, dims: dict | None = None) -> 
         pass
 
 
-def event(event_type: str, meta: dict | None = None) -> None:
+def event(event_type: str, meta: dict | None = None, *, workspace_id: str | None = None,
+          origin: str | None = None, value_num: float | None = None) -> None:
+    """A product event (recording_started/stopped, …) → analytics_events downstream.
+    workspace_id/origin/value_num map straight onto the analytics_events columns
+    (the Conclave metrics_consumer already forwards them)."""
     if not enabled():
         return
     try:
+        msg: dict = {"kind": "event", "event_type": event_type, "meta": meta}
+        if workspace_id:
+            msg["workspace_id"] = workspace_id
+        if origin:
+            msg["origin"] = origin
+        if value_num is not None:
+            msg["value_num"] = float(value_num)
         with _lock:
-            _discrete.append({"kind": "event", "event_type": event_type, "meta": meta})
+            _discrete.append(msg)
     except Exception:  # noqa: BLE001
         pass
 
@@ -139,14 +212,20 @@ def _pctl(xs: list[float], p: float) -> float:
     return s[k]
 
 
-def _rtf_samples(entries: list[tuple[float, float, float]]) -> list[dict]:
+def _rtf_samples(entries: list[tuple[float, float, float]], *, now: float | None = None) -> list[dict]:
     """Wire-shaped RTF samples from rolling `(t_monotonic, compute_sec, audio_sec)` entries. PURE →
-    unit-testable. `rtf` = Σcompute/Σaudio (the TRUE real-time factor: duration-weighted, so it's immune
-    to frame-vs-step size — no 2× inflation — and buffering calls with ~0 compute average in instead of
-    reading as rtf≈0). `rtf_p95`/`rtf_max` = p95/max of per-1 s-bucket RTFs (the worst second in the
-    window, a meaningful tail — not the worst single frame)."""
-    total_c = sum(c for _t, c, _a in entries)
-    total_a = sum(a for _t, _c, a in entries)
+    unit-testable. `rtf` = Σcompute/Σaudio over the last RTF_WINDOW_SEC (the TRUE real-time factor:
+    duration-weighted, so it's immune to frame-vs-step size — no 2× inflation — and buffering calls
+    with ~0 compute average in instead of reading as rtf≈0). `rtf_p95`/`rtf_max` = p95/max of
+    per-1 s-bucket RTFs over ALL entries handed in (the TAIL_WINDOW_SEC population — a p95 over ~10
+    buckets was just "the worst recent second"). `now` anchors the rtf window; defaults to the newest
+    entry so pure-input tests stay deterministic."""
+    if not entries:
+        return []
+    anchor = max(t for t, _c, _a in entries) if now is None else now
+    recent = [e for e in entries if anchor - e[0] <= RTF_WINDOW_SEC]
+    total_c = sum(c for _t, c, _a in recent)
+    total_a = sum(a for _t, _c, a in recent)
     if total_a <= 0:
         return []
     rtf = total_c / total_a
@@ -205,38 +284,76 @@ def _container_samples(source: str = "cvm:capture-diart") -> list[dict]:
 
 
 def _drain_window() -> list[dict]:
-    """Snapshot the aggregation window. lag/asr/counters reset per-flush (responsive); rtf is a ROLLING
-    RTF_WINDOW_SEC window (pruned by age, NOT cleared) so it stays smooth. Returns wire-shaped messages."""
+    """Snapshot the aggregation window. lat/buf/asr/counters reset per-flush (responsive); rtf is a
+    ROLLING window per session (pruned to TAIL_WINDOW_SEC, NOT cleared) so `rtf` stays smooth and
+    p95/max keep a real tail population. Per-session accumulators emit one sample-set per live
+    session (dims.session + workspace_id); ended sessions drain once more, then their state drops.
+    Returns wire-shaped messages."""
     with _lock:
         _now = time.monotonic()
-        _rtf[:] = [e for e in _rtf if _now - e[0] <= RTF_WINDOW_SEC]   # prune old; keep the rolling window
-        rtf_entries = list(_rtf)
-        lag, asr = _lag[:], _asr_ms[:]
+        for sid in list(_rtf):
+            _rtf[sid] = [e for e in _rtf[sid] if _now - e[0] <= TAIL_WINDOW_SEC]
+        rtf_by_sid = {sid: list(es) for sid, es in _rtf.items() if es}
+        lat_by_sid = {sid: xs[:] for sid, xs in _lat.items() if xs}
+        buf_by_sid = {sid: xs[:] for sid, xs in _buf.items() if xs}
+        ws_snapshot = dict(_session_ws)
+        for xs in _lat.values():
+            xs.clear()
+        for xs in _buf.values():
+            xs.clear()
+        asr = _asr_ms[:]
         counters = dict(_counters)
         discrete = _discrete[:]
-        _lag.clear(); _asr_ms.clear()
+        _asr_ms.clear()
         _counters.clear(); _discrete.clear()
+        # ended sessions: this drain still carries their final samples (snapshotted
+        # above); drop the state now so nothing accumulates for dead sessions.
+        for sid in _ended:
+            _rtf.pop(sid, None); _lat.pop(sid, None); _buf.pop(sid, None); _session_ws.pop(sid, None)
+        _ended.clear()
+
+    def stamp(ms: list[dict], sid: str) -> list[dict]:
+        ws = ws_snapshot.get(sid)
+        for m in ms:
+            if sid:
+                m["dims"] = {**(m.get("dims") or {}), "session": sid}
+            if ws:
+                m["workspace_id"] = ws
+        return ms
 
     msgs: list[dict] = list(discrete)
-    msgs.extend(_rtf_samples(rtf_entries))
-    if lag:
-        msgs.append({"kind": "sample", "source": "diart", "metric": "lag_sec", "value": max(lag)})
-        msgs.append({"kind": "sample", "source": "diart", "metric": "lag_mean_sec",
-                     "value": statistics.fmean(lag)})
+    for sid, entries in sorted(rtf_by_sid.items()):
+        msgs.extend(stamp(_rtf_samples(entries, now=_now), sid))
+    for sid, lat in sorted(lat_by_sid.items()):
+        msgs.extend(stamp([
+            {"kind": "sample", "source": "diart", "metric": "lag_sec", "value": max(lat)},
+            {"kind": "sample", "source": "diart", "metric": "lag_mean_sec", "value": statistics.fmean(lat)},
+        ], sid))
+    for sid, buf in sorted(buf_by_sid.items()):
+        msgs.extend(stamp([
+            {"kind": "sample", "source": "diart", "metric": "buffered_audio_sec", "value": max(buf)},
+        ], sid))
     if asr:
         msgs.append({"kind": "sample", "source": "asr", "metric": "latency_ms", "value": _pctl(asr, 50)})
         msgs.append({"kind": "sample", "source": "asr", "metric": "latency_p95_ms", "value": _pctl(asr, 95)})
     for name, n in counters.items():
         msgs.append({"kind": "sample", "source": "diart", "metric": name, "value": float(n)})
+    # Registered gauges (e.g. diart.active_sessions) — read every flush so the series is a
+    # continuous beat: the dashboard can tell "0 sessions" apart from "diart down" by age.
+    for (source, metric), fn in list(_gauges.items()):
+        try:
+            msgs.append({"kind": "sample", "source": source, "metric": metric, "value": float(fn())})
+        except Exception:  # noqa: BLE001 — a broken gauge must not kill the flush
+            pass
     # Per-container resource use (this diart container's own cgroup) — isolates diart from the whole-CVM
     # psutil number so scaling analysis can see "how much is diart vs conclave/infra". No-op off cgroup-v2.
     msgs.extend(_container_samples())
-    # Track 0: stamp the per-policy/run context onto every sample that lacks its own dims (so a sweep
-    # cell's curve is attributable). An already-tagged sample keeps its own dims (no cross-run leakage).
+    # Track 0: MERGE the per-policy/run context into every sample's dims (a sample's own keys — e.g.
+    # session — win on collision) so a sweep cell's curve stays attributable alongside session dims.
     if _ctx:
         for m in msgs:
-            if m.get("kind") == "sample" and not m.get("dims"):
-                m["dims"] = dict(_ctx)
+            if m.get("kind") == "sample":
+                m["dims"] = {**_ctx, **(m.get("dims") or {})}
     return msgs
 
 

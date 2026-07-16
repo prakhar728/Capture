@@ -44,7 +44,7 @@ def test_http_job_runs_and_posts_identity_free_result():
         fetched["ref"] = ref
         return b"RIFFfakeaudio"
 
-    def fake_post(url, job_id, segments, authoritative, elapsed=None, timings=None):
+    def fake_post(url, job_id, segments, authoritative, elapsed=None, timings=None, audio_sec=None):
         posted.update({"url": url, "job_id": job_id, "segments": segments,
                        "authoritative": authoritative, "elapsed": elapsed})
 
@@ -67,7 +67,7 @@ def test_http_job_honours_authoritative_false():
     worker.process_http_job(_job(authoritative="0"), base_url="https://c/api/diarize/jobs",
                             diarizer=MockDiarizer(_script()),
                             fetch=lambda ref: b"a",
-                            post=lambda u, j, s, a, e=None, t=None: posted.update(authoritative=a),
+                            post=lambda u, j, s, a, e=None, t=None, d=None: posted.update(authoritative=a),
                             heartbeat=lambda *a: None)
     assert posted["authoritative"] is False
 

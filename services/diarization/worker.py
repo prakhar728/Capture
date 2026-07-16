@@ -40,7 +40,8 @@ def fetch_audio(audio_ref: str) -> bytes:
 
 
 def post_result(callback_url: str, job_id: str, segments: list[dict], authoritative: bool,
-                elapsed: float | None = None, timings: dict | None = None) -> None:
+                elapsed: float | None = None, timings: dict | None = None,
+                audio_sec: float | None = None) -> None:
     """POST the diarization result back to Conclave's /api/diarize/result callback."""
     import httpx
 
@@ -50,6 +51,10 @@ def post_result(callback_url: str, job_id: str, segments: list[dict], authoritat
         body["elapsed"] = elapsed  # operator cockpit: per-clip diarization time
     if timings:
         body["timings"] = timings  # POSTPASS-TIMING-WATERFALL: per-stage seconds for the cockpit
+    if audio_sec is not None:
+        # TRUE decoded clip duration — Conclave's rtf denominator. Last-segment end (its old
+        # fallback) under-reports on trailing silence and is None when no segment survives.
+        body["audio_sec"] = audio_sec
     resp = httpx.post(callback_url, headers=headers, json=body, timeout=60.0)
     resp.raise_for_status()
 
@@ -140,7 +145,8 @@ def process_job(fields: dict, *, client, msg_id: str, diarizer=None,
     segments = transcript.get("segments", [])
     timings = _stage_timings(payload.get("enqueued_at"), fetch_sec=td - tf,
                              decode_sec=t0 - td, diarize_sec=diarize_sec, claim_wall=claim_wall)
-    post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings)
+    post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings,
+         round(audio.size / float(config.TARGET_SAMPLE_RATE), 3))
 
     if job_id:
         jobqueue.set_status(client, job_id, "done", segments=len(segments),
@@ -263,7 +269,8 @@ def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_aud
         segments = transcript.get("segments", [])
         timings = _stage_timings(payload.get("enqueued_at"), fetch_sec=td - tf,
                                  decode_sec=t0 - td, diarize_sec=diarize_sec, claim_wall=claim_wall)
-        post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings)  # server xacks
+        post(callback_url, job_id, segments, authoritative, round(diarize_sec, 3), timings,
+             round(audio.size / float(config.TARGET_SAMPLE_RATE), 3))  # server xacks
         log.info("worker(http): job %s done (%d segs, diarize %.1fs, timings %s)", job_id,
                  len(segments), diarize_sec, timings)
         return "done"

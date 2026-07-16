@@ -131,7 +131,7 @@ def _recording_post():
     """A post fake that records the 6th positional arg (timings)."""
     rec = {}
 
-    def fake_post(url, job_id, segments, authoritative, elapsed=None, timings=None):
+    def fake_post(url, job_id, segments, authoritative, elapsed=None, timings=None, audio_sec=None):
         rec["timings"] = timings
         rec["elapsed"] = elapsed
 
