@@ -78,6 +78,27 @@ def test_worker_processes_job_and_posts_identity_free_result(r):
     assert r.xpending(STREAM, GROUP)["pending"] == 0            # acked
 
 
+def test_worker_posts_true_decoded_audio_duration(r):
+    """The result POST carries audio_sec = decoded samples / 16k (here: the fixture's 3 s clip) —
+    NOT last-segment end. Trailing silence made the segment-end fallback under-report Conclave's
+    diarizen RTF denominator (and None it when no segment survived)."""
+    posted = {}
+
+    def fake_post(url, job_id, segments, authoritative, elapsed=None, timings=None, audio_sec=None):
+        posted.update({"audio_sec": audio_sec, "elapsed": elapsed})
+
+    # Script ends at 2.0 s but the decoded clip is 3.0 s (1 s trailing silence).
+    job_id = _submit(r)
+    msg_id, fields = jobqueue.read_new(r, count=8)[0]
+    result = worker.process_job(fields, client=r, msg_id=msg_id,
+                                diarizer=MockDiarizer([Segment(0.0, 2.0, "speaker0")]),
+                                fetch=lambda ref: b"RIFFfakeaudio", post=fake_post)
+
+    assert result == "done"
+    assert posted["audio_sec"] == pytest.approx(3.0)
+    assert posted["elapsed"] is not None
+
+
 def test_worker_exception_leaves_job_pending(r):
     def boom_fetch(ref):
         raise RuntimeError("audio endpoint down")
