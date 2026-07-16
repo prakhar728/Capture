@@ -359,6 +359,17 @@ class _LiveInPerson:
 
 _SESSIONS: dict[str, _LiveInPerson] = {}
 _SESSIONS_LOCK = asyncio.Lock()
+# Live-recorder gauge: emitted every metrics flush (~5s) once the flusher runs, so the
+# cockpit's "Recording now · app" reads len(_SESSIONS) — and its AGE says whether a 0 is
+# "nobody recording" (fresh) or "diart down" (stale). Registration is idempotent.
+metrics.register_gauge("diart", "active_sessions", lambda: float(len(_SESSIONS)))
+
+
+@app.on_event("startup")
+async def _start_metrics_flusher() -> None:
+    """Start the metrics flusher at BOOT (not first-connect) so active_sessions is a
+    continuous beat from process start — a dashboard '—' means diart is down, not idle."""
+    metrics.ensure_flusher()
 
 
 async def _finalize_inperson(uid: str, live: _LiveInPerson, *, already_flushed: bool) -> None:
@@ -381,9 +392,14 @@ async def _finalize_inperson(uid: str, live: _LiveInPerson, *, already_flushed: 
         await _notify_meeting_completed(uid, live.workspace, live.store)
         trigger_postpass(rec, live.workspace, live.sr)
     finally:
-        # Operator cockpit: total live session wall-duration (first connect → finalize).
+        # Operator cockpit: total live session wall-duration (first connect → finalize),
+        # a durable recording_stopped event, and the session's metric-state teardown.
         try:
-            metrics.sample("diart", "session_duration_sec", time.monotonic() - live.started_at)
+            duration = time.monotonic() - live.started_at
+            metrics.sample("diart", "session_duration_sec", duration, dims={"session": uid})
+            metrics.event("recording_stopped", meta={"uid": uid, "duration_sec": round(duration, 1)},
+                          workspace_id=live.workspace, origin="in_person", value_num=duration)
+            metrics.session_ended(uid)
         except Exception:  # noqa: BLE001
             pass
         # Delete the ephemeral on-disk recording — the post-pass + upload already hold `rec` in RAM, so the
@@ -497,6 +513,10 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
         my_gen = live.gen
         async with _SESSIONS_LOCK:
             _SESSIONS[uid] = live
+        # Fresh session (not a resume): register for per-session metric attribution and
+        # record the durable start event ("recordings started today" incl. abandoned ones).
+        metrics.session_started(uid, workspace)
+        metrics.event("recording_started", meta={"uid": uid}, workspace_id=workspace, origin="in_person")
 
     async def _safe_send(payload) -> bool:
         """Best-effort send. A dropped/closed socket must NEVER crash the handler:
@@ -569,25 +589,38 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
     # the reconnect storm can't start. audio_q is UNBOUNDED so the streaming diarizer always sees
     # contiguous audio (dropping frames would corrupt its speaker state).
     audio_q: asyncio.Queue = asyncio.Queue()
+    # RTF warm-up guard: the FIRST diarize call of a fresh session pays lazy graph/JIT init
+    # on top of compute, skewing the first flush window high (cold_start_ms already reports
+    # model build separately). Resumed sessions are already warm.
+    rtf_warm = resumed
 
     async def _diarize_consumer() -> None:
         """Drain buffered audio → diarize (off the reader) → hand spans to the ASR consumer.
         `None` = stop sentinel enqueued at finalize."""
+        nonlocal rtf_warm
         while True:
-            chunk = await audio_q.get()
+            item = await audio_q.get()
             try:
-                if chunk is None:
+                if item is None:
                     return
-                # Operator cockpit (cheap in-memory notes): lag = buffered audio still awaiting
-                # diarize (grows at RTF>1); RTF = diarize wall-time / chunk audio-seconds.
+                chunk, t_arrival = item
+                # Operator cockpit (cheap in-memory notes), all session-keyed:
+                #   buffered_audio_sec = audio still awaiting diarize (grows at RTF>1);
+                #   RTF = diarize wall-time / chunk audio-seconds (duration-weighted at flush);
+                #   lag  = arrival→diarized latency (queue wait + in-flight compute) — the
+                #          honest "how far behind live are we", noted AFTER the call.
                 chunk_sec = len(chunk) / sr if sr else 0.0
-                metrics.note_lag(audio_q.qsize() * chunk_sec)
+                metrics.note_buffered(audio_q.qsize() * chunk_sec, session=uid)
                 _t0 = time.monotonic()
                 spans = await run_in_threadpool(session.diarize_only, chunk)
                 if chunk_sec > 0:
-                    # pass compute-time + audio-seconds separately; RTF is duration-weighted at flush
-                    # (immune to the frame-vs-step size — the old (…/chunk_sec) 2× over-reported).
-                    metrics.note_rtf(time.monotonic() - _t0, chunk_sec)
+                    if rtf_warm:
+                        # compute-time + audio-seconds separately; RTF is duration-weighted at
+                        # flush (immune to frame-vs-step size — the old /chunk_sec 2× over-reported).
+                        metrics.note_rtf(time.monotonic() - _t0, chunk_sec, session=uid)
+                    else:
+                        rtf_warm = True
+                metrics.note_chunk_latency(time.monotonic() - t_arrival, session=uid)
                 for span in spans:
                     _enqueue(span)
             finally:
@@ -615,7 +648,7 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             # Neither diarize NOR ASR runs on this loop now, so it returns to receive_bytes() immediately
             # and the socket is drained at realtime no matter how slow diarize is (#29b).
             session.append_recording(chunk)
-            audio_q.put_nowait(chunk)
+            audio_q.put_nowait((chunk, time.monotonic()))   # arrival-stamped → true lag downstream
     except WebSocketDisconnect as exc:
         # 4001 = deliberate client cancel → discard. Any other close (1006/1001) is a mid-stream DROP.
         if exc.code == CANCEL_CLOSE_CODE:
@@ -631,6 +664,9 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             if _SESSIONS.get(uid) is live and not live.finalizing:
                 if cancelled:
                     _SESSIONS.pop(uid, None)
+                    metrics.event("recording_stopped", meta={"uid": uid, "reason": "cancelled"},
+                                  workspace_id=live.workspace, origin="in_person")
+                    metrics.session_ended(uid)
                     try:
                         live.session.cleanup_recording()   # 4001 discard → delete the ephemeral recording now
                     except Exception:  # noqa: BLE001 — never let cleanup crash the uninterruptible teardown
