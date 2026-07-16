@@ -167,3 +167,25 @@ def test_poll_once_drains_new_jobs(r):
                          fetch=lambda ref: b"a", post=lambda *a: posted.append(a[1]))
     assert n == 2 and len(posted) == 2
     assert r.xpending(STREAM, GROUP)["pending"] == 0
+
+
+def test_post_result_puts_audio_sec_in_the_wire_body(monkeypatch):
+    """The JSON body (not just the process_job argument) carries audio_sec — the seam
+    Conclave actually reads. Captured via a fake httpx.post."""
+    import httpx
+
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            return None
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured.update(json)
+        return _Resp()
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    worker.post_result("http://cb", "j1", [{"start": 0.0, "end": 1.0, "local_speaker": "s0"}],
+                       True, elapsed=1.5, timings={"diarize_sec": 1.5}, audio_sec=3.0)
+    assert captured["audio_sec"] == 3.0
+    assert captured["elapsed"] == 1.5

@@ -104,3 +104,27 @@ def test_active_sessions_gauge_zero_after_finalize(client):
     assert len(gauges) == 1
     assert gauges[0]["value"] == pytest.approx(0.0)
     assert gauges[0]["source"] == "diart"
+
+
+def test_lag_includes_queue_wait_not_just_compute(client, monkeypatch):
+    """lag_sec is measured from WS ARRIVAL (reader enqueue), so chunks that sit in the
+    queue behind a slow diarizer report queue-wait + compute — not compute alone.
+
+    A diarizer sleeping ~80ms per frame while 6 frames arrive back-to-back makes the
+    last chunk wait ~0.4s; a compute-only regression (stamping arrival at DEQUEUE)
+    would cap every latency near 0.08s. Assert the max well above that."""
+    import time as _time
+
+    class _SlowDiarizer(MockDiarizer):
+        def feed(self, chunk, sr):
+            _time.sleep(0.08)
+            return super().feed(chunk, sr)
+
+    monkeypatch.setattr(service, "build_diarizer", lambda: _SlowDiarizer([Segment(0.0, 1.0, "s0")]))
+    _run_session(client, "slowq", frames=6)
+    msgs = metrics._drain_window()
+    lag = [m for m in msgs if m.get("metric") == "lag_sec"]
+    assert lag, "expected a lag_sec sample"
+    assert lag[0]["value"] >= 0.2, (
+        f"lag_sec {lag[0]['value']:.3f}s looks compute-only — queue wait is not being counted"
+    )
