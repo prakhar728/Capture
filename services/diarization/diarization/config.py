@@ -60,8 +60,9 @@ SCORE_BETA = float(os.environ.get("CAPTURE_SCORE_BETA", "-7.67"))
 # diart  → live/in-person acoustic diarization on CPU (streaming)
 # diarizen → post-meeting batch re-clustering on GPU (authoritative)
 # remote → torch-free caller forwards audio to a standalone diarizen box, identity-free
-# Each engine pins an incompatible torch, so each lives in its OWN venv; the import stays lazy.
-DIARIZATION_ENGINE = os.environ.get("CAPTURE_DIARIZER", "diart")  # diart | diarizen | remote
+# deepgram → managed cloud diarization+ASR (streaming live / batch post-pass); torch-free, no venv
+# Each self-hosted engine pins an incompatible torch, so each lives in its OWN venv; the import stays lazy.
+DIARIZATION_ENGINE = os.environ.get("CAPTURE_DIARIZER", "diart")  # diart | diarizen | remote | deepgram
 
 # --- diart live tuning knobs (Track 0 policy surface; swept by Track C) ---
 DIART_STEP = float(os.environ.get("CAPTURE_DIART_STEP", "0.5"))       # diart sliding-window hop
@@ -73,6 +74,25 @@ DIART_EMBEDDING = os.environ.get("CAPTURE_DIART_EMBEDDING", "pyannote/wespeaker-
 DIARIZER_REMOTE_URL = os.environ.get("CAPTURE_DIARIZER_URL", "")
 DIARIZER_REMOTE_TOKEN = os.environ.get("CAPTURE_DIARIZE_TOKEN", "")
 DIARIZER_REMOTE_TIMEOUT = float(os.environ.get("CAPTURE_DIARIZER_TIMEOUT", "600"))
+
+# --- Deepgram engine (CAPTURE_DIARIZER=deepgram live/batch; CAPTURE_TRANSCRIBER=deepgram) ----------
+# Managed cloud diarization + ASR. The live engine bridges the mic PCM to Deepgram's streaming WS; the
+# batch engine (worker) POSTs the recording to /v1/listen and maps utterances → g{N} spans WITH text.
+# mip_opt_out is ALWAYS sent (no third-party retention — the confidential posture). Key lives in env
+# only (capture/.env local, sealed env in prod) — never in git.
+DEEPGRAM_API_KEY = os.environ.get("CAPTURE_DEEPGRAM_API_KEY", "")
+DEEPGRAM_HOST = os.environ.get("CAPTURE_DEEPGRAM_HOST", "api.deepgram.com")   # api.eu.deepgram.com for EU
+DEEPGRAM_MODEL = os.environ.get("CAPTURE_DEEPGRAM_MODEL", "nova-3")
+DEEPGRAM_TIMEOUT = float(os.environ.get("CAPTURE_DEEPGRAM_TIMEOUT", "300"))   # batch POST ceiling
+# live span-builder tuning (M2) — mirror diart's close semantics so labels feel the same
+DEEPGRAM_GAP_SEC = float(os.environ.get("CAPTURE_DEEPGRAM_GAP_SEC", "0.6"))
+DEEPGRAM_MAX_SPAN_SEC = float(os.environ.get("CAPTURE_DEEPGRAM_MAX_SPAN_SEC", "10.0"))
+DEEPGRAM_UTTERANCE_END_MS = os.environ.get("CAPTURE_DEEPGRAM_UTTERANCE_END_MS", "1000")
+
+# --- transcriber selection (in-person live ASR) ---
+# near     → NEAR Whisper per-span (the default, unchanged)
+# deepgram → text comes from the SAME Deepgram live stream as diarization (requires CAPTURE_DIARIZER=deepgram)
+TRANSCRIBER_ENGINE = os.environ.get("CAPTURE_TRANSCRIBER", "near")  # near | deepgram
 
 # --- DiariZen windowing / long-meeting safety (the validated operating point) ---
 DIARIZEN_MAX_CLIP_SEC = float(os.environ.get("CAPTURE_DIARIZEN_MAX_CLIP_SEC", "1800"))   # 30-min chunk-ON threshold
