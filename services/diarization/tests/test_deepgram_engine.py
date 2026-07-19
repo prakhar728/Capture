@@ -42,6 +42,30 @@ def test_utterances_missing_speaker_defaults_g0_and_strips_text():
     assert segs == [Segment(0.0, 1.0, "g0", text="hey")]
 
 
+def test_utterances_skip_bad_timing_keep_good():
+    # Missing/unusable TIMING must not nuke the whole post-pass — skip that one, keep the good ones.
+    segs = utterances_to_segments([
+        {"start": 1.0, "speaker": 0, "transcript": "no end"},               # missing end → skipped
+        {"start": "x", "end": 3.0, "speaker": 0, "transcript": "bad start"}, # non-numeric → skipped
+        {"start": 2.0, "end": 3.0, "speaker": 1, "transcript": "good"},      # kept
+    ])
+    assert segs == [Segment(2.0, 3.0, "g1", text="good")]
+
+
+def test_utterances_null_speaker_keeps_text_as_g0():
+    # A null/missing speaker is NOT fatal — keep the transcript under g0 rather than dropping text.
+    segs = utterances_to_segments([{"start": 0.0, "end": 1.0, "speaker": None, "transcript": "hi"}])
+    assert segs == [Segment(0.0, 1.0, "g0", text="hi")]
+
+
+def test_spanbuilder_skips_word_with_bad_timing():
+    from diarization.deepgram_engine import SpanBuilder
+    b = SpanBuilder(gap_sec=0.6, max_span_sec=10.0)
+    b.add_final([{"start": 0.0, "speaker": 0, "punctuated_word": "x"},              # missing end → skipped
+                 {"start": 0.6, "end": 1.0, "speaker": 0, "punctuated_word": "ok"}]) # kept
+    assert b.text_for(0.0, 1.0) == "ok"
+
+
 # ── DeepgramBatchDiarizer.finish() (httpx mocked) ───────────────
 
 class _FakeResp:

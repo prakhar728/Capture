@@ -52,15 +52,17 @@ def utterances_to_segments(utterances: list[dict]) -> list[Segment]:
     Speaker int → `g{N}` matches DiariZen's linker convention, so downstream (identify-spans,
     reconcile, the FE speaker-colour map) treats Deepgram and DiariZen labels identically.
     """
-    segs = [
-        Segment(
-            float(u["start"]),
-            float(u["end"]),
-            f"g{int(u.get('speaker', 0))}",
-            text=(u.get("transcript") or "").strip(),
-        )
-        for u in utterances
-    ]
+    segs: list[Segment] = []
+    for u in utterances:
+        try:
+            start, end = float(u["start"]), float(u["end"])
+            spk = int(u.get("speaker") or 0)
+        except (KeyError, TypeError, ValueError):
+            # Skip ONE malformed utterance rather than raising and losing the whole authoritative
+            # post-pass for the clip (Deepgram shouldn't emit these with diarize=true — defensive).
+            log.warning("deepgram batch: skipping malformed utterance %r", u)
+            continue
+        segs.append(Segment(start, end, f"g{spk}", text=(u.get("transcript") or "").strip()))
     segs.sort(key=lambda s: (s.start, s.local_speaker))
     return segs
 
@@ -163,9 +165,13 @@ class SpanBuilder:
 
     def add_final(self, words: list[dict]) -> None:
         for w in words:
+            try:
+                start, end = float(w["start"]), float(w["end"])
+                spk = int(w.get("speaker") or 0)
+            except (KeyError, TypeError, ValueError):
+                continue   # skip one malformed word rather than ending the whole live preview
             self.words.append({
-                "start": float(w["start"]), "end": float(w["end"]),
-                "speaker": int(w.get("speaker", 0)),
+                "start": start, "end": end, "speaker": spk,
                 "word": w.get("punctuated_word") or w.get("word", ""),
             })
 
