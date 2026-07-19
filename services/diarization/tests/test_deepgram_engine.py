@@ -138,3 +138,166 @@ def test_factory_deepgram_without_key_unavailable(monkeypatch):
     monkeypatch.setattr(config, "DEEPGRAM_API_KEY", "")
     with pytest.raises(DiarizerUnavailable):
         factory.build_diarizer(mode="batch")
+
+
+# ════════════════════════════════════════════════════════════════════════════════════════════
+# M2 — live streaming
+# ════════════════════════════════════════════════════════════════════════════════════════════
+import json
+import threading
+
+from diarization.asr import NearWhisperTranscriber, build_transcriber
+from diarization.deepgram_engine import (
+    DeepgramLiveDiarizer, DeepgramSession, DeepgramTranscriber, SpanBuilder,
+)
+
+
+def _w(start, end, spk, word):
+    return {"start": start, "end": end, "speaker": spk, "punctuated_word": word}
+
+
+# ── SpanBuilder (deterministic, thread-free) ────────────────────
+
+def test_spanbuilder_cuts_on_speaker_change():
+    b = SpanBuilder(gap_sec=0.6, max_span_sec=10.0)
+    b.add_final([_w(0.0, 0.5, 0, "Hello"), _w(0.6, 1.0, 0, "there")])
+    assert b.drain(flush=False) == []                       # last group still open
+    b.add_final([_w(1.5, 2.0, 1, "Hi"), _w(2.1, 2.5, 1, "back")])
+    out = b.drain(flush=False)
+    assert out == [Segment(0.0, 1.0, "speaker0")]           # speaker0 closed by the s1 boundary; pure (no text)
+    assert out[0].text is None
+    assert b.drain(flush=True) == [Segment(1.5, 2.5, "speaker1")]
+
+
+def test_spanbuilder_cuts_on_gap():
+    b = SpanBuilder(gap_sec=0.6, max_span_sec=10.0)
+    b.add_final([_w(0.0, 0.5, 0, "one"), _w(2.0, 2.5, 0, "two")])   # 1.5s gap > 0.6 → boundary
+    assert b.drain(flush=False) == [Segment(0.0, 0.5, "speaker0")]
+
+
+def test_spanbuilder_cuts_on_max_span():
+    b = SpanBuilder(gap_sec=0.6, max_span_sec=3.0)
+    b.add_final([_w(0.0, 1.0, 0, "a"), _w(1.1, 2.0, 0, "b"), _w(2.1, 3.5, 0, "c"), _w(3.6, 4.0, 0, "d")])
+    out = b.drain(flush=True)
+    assert len(out) >= 2 and out[0].start == 0.0            # long same-speaker run is chopped
+
+
+def test_spanbuilder_text_for_reads_words_in_range():
+    b = SpanBuilder(gap_sec=0.6, max_span_sec=10.0)
+    b.add_final([_w(0.0, 0.5, 0, "Hello"), _w(0.6, 1.0, 0, "there"), _w(1.5, 2.0, 1, "Hi")])
+    assert b.text_for(0.0, 1.0) == "Hello there"
+    assert b.text_for(1.4, 2.1) == "Hi"
+
+
+# ── DeepgramSession with a fake WS ──────────────────────────────
+
+class _FakeWS:
+    """Yields scripted Deepgram messages; if keep_open, blocks after them until close() (like a real
+    idle WS) so feed_audio still sees an OPEN connection. Records sent frames."""
+    def __init__(self, messages, keep_open=False):
+        self._messages = list(messages)
+        self._keep_open = keep_open
+        self._closed = threading.Event()
+        self.sent = []
+    def __iter__(self):
+        for m in self._messages:
+            yield m
+        if self._keep_open:
+            self._closed.wait()      # simulate an open WS blocked on recv until close()
+    def send(self, data):
+        self.sent.append(data)
+    def close(self):
+        self._closed.set()
+
+
+def _results(words, is_final=True):
+    return json.dumps({"type": "Results", "is_final": is_final,
+                       "channel": {"alternatives": [{"words": words}]}})
+
+
+def _session_with(messages, keep_open=False):
+    fake = _FakeWS(messages, keep_open=keep_open)
+    sess = DeepgramSession(api_key="k", connect=lambda url, key: fake)
+    return sess, fake
+
+
+def test_session_emits_spans_and_text(monkeypatch):
+    monkeypatch.setattr(config, "DEEPGRAM_GAP_SEC", 0.6)
+    monkeypatch.setattr(config, "DEEPGRAM_MAX_SPAN_SEC", 10.0)
+    msgs = [
+        _results([_w(0.0, 0.5, 0, "Hello"), _w(0.6, 1.0, 0, "there")]),
+        _results([_w(1.5, 2.0, 1, "Hi"), _w(2.1, 2.5, 1, "back")]),
+    ]
+    sess, _ = _session_with(msgs)
+    sess.start("ws1")
+    segs = sess.finish(drain_timeout=2.0)
+    assert [s.local_speaker for s in segs] == ["speaker0", "speaker1"]
+    assert sess.text_for(0.0, 1.0) == "Hello there"
+    assert sess.text_for(1.5, 2.5) == "Hi back"
+
+
+def test_session_ignores_interim(monkeypatch):
+    msgs = [_results([_w(0.0, 0.5, 0, "draft")], is_final=False)]   # interim → not committed
+    sess, _ = _session_with(msgs)
+    sess.start("ws1")
+    assert sess.finish(drain_timeout=2.0) == []
+
+
+def test_session_feed_sends_pcm(monkeypatch):
+    sess, fake = _session_with([], keep_open=True)   # stays open so feed sees a live connection
+    sess.start("ws1")
+    sess.feed_audio(np.zeros(8000, np.float32))
+    fake.close()                                     # let the receiver end before finish drains
+    sess.finish(drain_timeout=2.0)
+    assert any(isinstance(x, (bytes, bytearray)) for x in fake.sent)   # PCM sent
+    assert any(isinstance(x, str) and "CloseStream" in x for x in fake.sent)  # closed cleanly
+
+
+def test_session_missing_key_raises():
+    with pytest.raises(RuntimeError, match="CAPTURE_DEEPGRAM_API_KEY"):
+        DeepgramSession(api_key="").start("ws1")
+
+
+# ── live diarizer + transcriber faces ───────────────────────────
+
+def test_live_diarizer_emits_pure_segments(monkeypatch):
+    sess, _ = _session_with([_results([_w(0.0, 0.5, 0, "hi"), _w(0.6, 1.0, 0, "yo")]),
+                             _results([_w(2.0, 2.5, 1, "sup")])])
+    diar = DeepgramLiveDiarizer(session=sess)
+    diar.start("ws1")
+    segs = diar.finish()
+    assert all(s.text is None for s in segs)             # seam stays pure; text via transcriber
+    assert [s.local_speaker for s in segs] == ["speaker0", "speaker1"]
+
+
+def test_transcriber_reads_session_and_skips_audio():
+    sess, _ = _session_with([])
+    sess._builder.add_final([_w(0.0, 1.0, 0, "hello world")])   # seed the buffer directly
+    tr = DeepgramTranscriber(sess)
+    assert tr.needs_audio is False
+    assert tr.transcribe(np.zeros(0, np.float32), 16_000, span=Segment(0.0, 1.0, "speaker0")) == "hello world"
+
+
+def test_build_transcriber_near_default(monkeypatch):
+    monkeypatch.setattr(config, "TRANSCRIBER_ENGINE", "near")
+    assert isinstance(build_transcriber(None), NearWhisperTranscriber)
+
+
+def test_build_transcriber_deepgram_shares_session(monkeypatch):
+    monkeypatch.setattr(config, "TRANSCRIBER_ENGINE", "deepgram")
+    sess, _ = _session_with([])
+    diar = DeepgramLiveDiarizer(session=sess)
+    tr = build_transcriber(diar)
+    assert isinstance(tr, DeepgramTranscriber) and tr._session is sess   # SAME session
+
+
+def test_build_transcriber_deepgram_requires_deepgram_diarizer(monkeypatch):
+    monkeypatch.setattr(config, "TRANSCRIBER_ENGINE", "deepgram")
+    with pytest.raises(RuntimeError, match="requires CAPTURE_DIARIZER=deepgram"):
+        build_transcriber(None)
+
+
+def test_factory_deepgram_live(monkeypatch):
+    monkeypatch.setattr(config, "DIARIZATION_ENGINE", "deepgram")
+    monkeypatch.setattr(config, "DEEPGRAM_API_KEY", "k")
+    assert isinstance(factory.build_diarizer(mode="live"), DeepgramLiveDiarizer)

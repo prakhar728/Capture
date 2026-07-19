@@ -42,7 +42,7 @@ from starlette.concurrency import run_in_threadpool
 
 from diarization import config
 from diarization import metrics
-from diarization.asr import NearWhisperTranscriber
+from diarization.asr import NearWhisperTranscriber, build_transcriber
 from diarization.audio import AudioDecodeError, decode_to_mono
 from diarization.diarize_only import segment_dict
 from diarization.enclave import get_attestation_quote
@@ -91,7 +91,7 @@ def _get_post_diarizer():
     """Lazy single batch diarizer for the POST path; the torch model loads on first finish()."""
     global _post_diarizer
     if _post_diarizer is None:
-        _post_diarizer = build_diarizer()
+        _post_diarizer = build_diarizer(mode="batch")
     return _post_diarizer
 
 
@@ -506,7 +506,15 @@ async def inperson_stream(ws: WebSocket, uid: str, workspace: str = "default", t
             await ws.close(code=1011)
             return
         sr = config.TARGET_SAMPLE_RATE
-        session = InPersonSession(diarizer=diarizer, asr=NearWhisperTranscriber(),
+        # Transcriber shares the diarizer's session when CAPTURE_TRANSCRIBER=deepgram (text from the
+        # same live stream); otherwise a standalone NEAR Whisper client. Falls back to NEAR if a
+        # deepgram transcriber is misconfigured, so a bad flag never kills the live session.
+        try:
+            asr = build_transcriber(diarizer)
+        except RuntimeError as exc:
+            log.warning("in-person: %s — falling back to NEAR Whisper", exc)
+            asr = NearWhisperTranscriber()
+        session = InPersonSession(diarizer=diarizer, asr=asr,
                                   publisher=RedisPublisher(), uid=uid, workspace=workspace, sample_rate=sr)
         await run_in_threadpool(session.start)
         live = _LiveInPerson(session=session, workspace=workspace, store=store, sr=sr)

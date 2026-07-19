@@ -23,9 +23,17 @@ from diarization import config
 
 
 class Transcriber(Protocol):
-    """Anything that turns a mono 16 kHz float clip into text. Faked in tests."""
+    """Anything that turns a diarized span into text. Faked in tests.
 
-    def transcribe(self, audio: np.ndarray, sample_rate: int) -> str: ...
+    `needs_audio`: True (NEAR) → the orchestrator slices the span's audio and passes it; False
+    (Deepgram) → text comes from the shared live session by time-range, so the slice is skipped.
+    `span` (optional) lets a session-backed transcriber look up its own buffer; audio-based
+    transcribers ignore it.
+    """
+
+    needs_audio: bool
+
+    def transcribe(self, audio: np.ndarray, sample_rate: int, span=None) -> str: ...
 
 
 def _wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
@@ -47,6 +55,8 @@ class NearWhisperTranscriber:
     contiguous). Network/transport only — no diarization, no identity.
     """
 
+    needs_audio = True   # NEAR transcribes the sliced span audio (vs Deepgram's session buffer)
+
     def __init__(self, url: str | None = None, token: str | None = None, model: str | None = None,
                  timeout: float = 120.0, language: str | None = None):
         self._url = (url or config.TRANSCRIPTION_SERVICE_URL).rstrip("/")
@@ -56,11 +66,12 @@ class NearWhisperTranscriber:
         self._language = language if language is not None else config.TRANSCRIPTION_LANGUAGE
         self._timeout = timeout
 
-    def transcribe(self, audio: np.ndarray, sample_rate: int) -> str:
+    def transcribe(self, audio: np.ndarray, sample_rate: int, span=None) -> str:
         import time
 
         import httpx
 
+        # `span` is ignored: NEAR transcribes the audio it is handed (the orchestrator sliced it).
         if not self._url:
             raise RuntimeError("CAPTURE_TRANSCRIPTION_SERVICE_URL unset — ASR not configured")
         # The configured URL may be the base (…/near.ai) or already the full endpoint
@@ -103,3 +114,23 @@ def _text_from_payload(payload: dict) -> str:
     if isinstance(segs, list) and segs:
         return " ".join(str(s.get("text", "")).strip() for s in segs).strip()
     return str(payload.get("text", "")).strip()
+
+
+def build_transcriber(diarizer=None) -> Transcriber:
+    """Select the live transcriber by `config.TRANSCRIBER_ENGINE` (near | deepgram).
+
+    `deepgram` shares the live diarizer's Deepgram session (text comes from the SAME stream as
+    diarization — no second ASR), so it REQUIRES the live engine to be a `DeepgramLiveDiarizer`.
+    `near` (default) is the standalone NEAR Whisper client, unchanged, and ignores `diarizer`.
+    """
+    engine = config.TRANSCRIBER_ENGINE
+    if engine == "deepgram":
+        from diarization.deepgram_engine import DeepgramLiveDiarizer, DeepgramTranscriber
+
+        if not isinstance(diarizer, DeepgramLiveDiarizer):
+            raise RuntimeError(
+                "CAPTURE_TRANSCRIBER=deepgram requires CAPTURE_DIARIZER=deepgram "
+                "(the transcriber shares the live engine's Deepgram session)"
+            )
+        return DeepgramTranscriber(diarizer.session)
+    return NearWhisperTranscriber()
