@@ -138,7 +138,7 @@ def process_job(fields: dict, *, client, msg_id: str, diarizer=None,
     audio_bytes = fetch(audio_ref)
     td = time.monotonic()
     audio = decode_to_mono(audio_bytes)
-    diar = diarizer or build_diarizer()
+    diar = diarizer or build_diarizer(mode="batch")
     t0 = time.monotonic()
     transcript = run_diarize(audio, workspace, diarizer=diar)
     diarize_sec = time.monotonic() - t0
@@ -262,7 +262,7 @@ def process_http_job(job: dict, *, base_url: str, diarizer=None, fetch=fetch_aud
         audio_bytes = fetch(audio_ref)
         td = time.monotonic()
         audio = decode_to_mono(audio_bytes)
-        diar = diarizer or build_diarizer()
+        diar = diarizer or build_diarizer(mode="batch")
         t0 = time.monotonic()
         transcript = run_diarize(audio, workspace, diarizer=diar)
         diarize_sec = time.monotonic() - t0

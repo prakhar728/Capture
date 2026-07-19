@@ -199,15 +199,23 @@ class InPersonSession:
         return out
 
     def _transcribe_span(self, span: Segment) -> dict | None:
-        """Slice the span's audio, ASR it, and shape one speaker-attributed segment (or None)."""
+        """ASR one diarized span → one speaker-attributed segment (or None).
+
+        Audio-based transcribers (NEAR) get the sliced span audio; session-backed ones (Deepgram,
+        `needs_audio=False`) read text by time-range from the shared live stream, so the slice is
+        skipped. `span` is passed either way so the session-backed path can look up its own buffer.
+        """
         if span.duration < _MIN_ASR_SEC:
             return None
-        audio = self._slice(span.start, span.end)
-        if audio.size == 0:
-            return None
+        if getattr(self._asr, "needs_audio", True):
+            audio = self._slice(span.start, span.end)
+            if audio.size == 0:
+                return None
+        else:
+            audio = np.zeros(0, np.float32)
         try:
             _t0 = time.monotonic()
-            text = self._asr.transcribe(audio, self._sr).strip()
+            text = self._asr.transcribe(audio, self._sr, span=span).strip()
             metrics.note_asr_latency((time.monotonic() - _t0) * 1000.0)
         except Exception as exc:  # noqa: BLE001 — a failed ASR span must NOT tear down the live session
             metrics.incr("asr_failures")

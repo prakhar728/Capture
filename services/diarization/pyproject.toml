@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "redis>=5.0",              # in-person segment publish onto the stream Conclave consumes (P2)
     "dstack-sdk>=0.5.2",       # TDX attestation quotes; lazy-imported, stub fallback off-TEE
+    "websockets>=12.0",        # Deepgram live streaming bridge (sync client); torch-free
 ]
 
 [project.optional-dependencies]

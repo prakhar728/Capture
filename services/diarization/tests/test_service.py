@@ -28,7 +28,7 @@ def _script():
 def client(monkeypatch):
     monkeypatch.setattr(service, "_TOKEN", TOKEN)
     monkeypatch.setattr(service, "_post_diarizer", None)  # reset the lazy singleton
-    monkeypatch.setattr(service, "build_diarizer", lambda: MockDiarizer(_script()))
+    monkeypatch.setattr(service, "build_diarizer", lambda mode="live": MockDiarizer(_script()))
     # POST decodes the upload via ffmpeg — bypass it with a fixed 3 s clip so the test is hermetic.
     monkeypatch.setattr(service, "decode_to_mono", lambda _bytes: np.zeros(3 * SR, dtype=np.float32))
     return TestClient(service.app)
@@ -104,7 +104,7 @@ def test_inperson_ws_publishes_speaker_attributed_then_done(client, monkeypatch)
     from diarization.publisher import InMemoryPublisher
 
     class _FakeASR:
-        def transcribe(self, audio, sample_rate):
+        def transcribe(self, audio, sample_rate, span=None):
             return "hello"
 
     pub = InMemoryPublisher()
@@ -138,7 +138,7 @@ def test_inperson_recording_file_deleted_after_finalize(client, monkeypatch, tmp
 
     monkeypatch.setattr(service.config, "RECORDING_DIR", str(tmp_path))   # InPersonSession reads this in __init__
     monkeypatch.setattr(service, "NearWhisperTranscriber",
-                        lambda: type("A", (), {"transcribe": lambda self, a, sr: "hi"})())
+                        lambda: type("A", (), {"transcribe": lambda self, a, sr, span=None: "hi"})())
     monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
     monkeypatch.setattr(service.config, "CONCLAVE_AUDIO_CHUNK_URL", "")
     monkeypatch.setattr(service.config, "POSTPASS_URL", "")
@@ -158,7 +158,7 @@ def _run_inperson_ws(client, monkeypatch, query: str):
     from diarization.publisher import InMemoryPublisher
 
     monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
-        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+        "A", (), {"transcribe": lambda self, a, sr, span=None: "hi"})())
     monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
     monkeypatch.setattr(service.config, "POSTPASS_URL", "")
     calls = {"upload": 0, "notify": []}
@@ -199,7 +199,7 @@ def test_inperson_cancel_skips_finalize(client, monkeypatch):
     from diarization.publisher import InMemoryPublisher
 
     monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
-        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+        "A", (), {"transcribe": lambda self, a, sr, span=None: "hi"})())
     monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
     monkeypatch.setattr(service.config, "POSTPASS_URL", "")
     calls = {"upload": 0, "notify": 0, "postpass": 0}
@@ -275,10 +275,18 @@ def _clear_inperson_sessions():
     service._SESSIONS.clear()
 
 
+@pytest.fixture(autouse=True)
+def _route_transcriber_to_near(monkeypatch):
+    """The in-person path now builds its transcriber via `build_transcriber(diarizer)`. Route that to
+    the (per-test patchable) `service.NearWhisperTranscriber` so the existing NEAR-fake monkeypatches
+    keep injecting through it — the deepgram transcriber is unit-tested separately."""
+    monkeypatch.setattr(service, "build_transcriber", lambda diarizer=None: service.NearWhisperTranscriber())
+
+
 def _inperson_fakes(monkeypatch):
     from diarization.publisher import InMemoryPublisher
     monkeypatch.setattr(service, "NearWhisperTranscriber", lambda: type(
-        "A", (), {"transcribe": lambda self, a, sr: "hi"})())
+        "A", (), {"transcribe": lambda self, a, sr, span=None: "hi"})())
     monkeypatch.setattr(service, "RedisPublisher", lambda: InMemoryPublisher())
     calls = {"upload": 0, "notify": 0, "postpass": 0, "rec_len": 0}
 
@@ -342,7 +350,7 @@ def _make_detached(uid, dropped_ago_sec, monkeypatch):
     from diarization.base import Segment
     from diarization.publisher import InMemoryPublisher
     sess = service.InPersonSession(diarizer=MockDiarizer([Segment(0.0, 1.0, "s0")]),
-                                   asr=type("A", (), {"transcribe": lambda s, a, sr: "hi"})(),
+                                   asr=type("A", (), {"transcribe": lambda s, a, sr, span=None: "hi"})(),
                                    publisher=InMemoryPublisher(), uid=uid, workspace="ws1", sample_rate=SR)
     sess.start()
     sess.feed_audio(np.zeros(SR, dtype=np.float32))    # 1s buffered so the recording is non-empty

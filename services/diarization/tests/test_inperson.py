@@ -22,7 +22,7 @@ class _FakeASR:
         self.calls = []
         self._texts = texts or {}
 
-    def transcribe(self, audio, sample_rate):
+    def transcribe(self, audio, sample_rate, span=None):
         self.calls.append(np.asarray(audio).copy())
         return self._texts.get(len(self.calls) - 1, f"text{len(self.calls)}")
 

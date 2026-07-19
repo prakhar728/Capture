@@ -22,8 +22,12 @@ def _script():
 
 def test_segment_carries_no_identity():
     s = Segment(0.0, 1.5, "speaker0")
-    assert {f for f in s.__dataclass_fields__} == {"start", "end", "local_speaker"}
+    # Separation shape + the optional post-pass `text` (None here). NEVER any identity field.
+    assert {f for f in s.__dataclass_fields__} == {"start", "end", "local_speaker", "text"}
+    assert s.text is None                       # separation-only unless a post-pass engine sets it
     assert s.duration == pytest.approx(1.5)
+    for forbidden in ("voiceprint", "name", "embedding", "confidence", "decision"):
+        assert forbidden not in s.__dataclass_fields__
     assert "voiceprint" not in repr(s).lower()  # diarizer never emits identity
 
 

@@ -24,12 +24,17 @@ _FEED_SEC = 0.5  # chunk size the diarizer is fed at
 
 
 def segment_dict(s: Segment) -> dict:
-    """Serialize a Segment to capture's wire shape — exactly three fields, no identity."""
-    return {
+    """Serialize a Segment to capture's wire shape — no identity. `text` is included ONLY when the
+    engine attached it (post-pass engines that also transcribe, e.g. Deepgram batch); separation-only
+    engines omit it, so the on-the-wire shape stays the same three fields for diart/DiariZen."""
+    d = {
         "start": round(s.start, 3),
         "end": round(s.end, 3),
         "local_speaker": s.local_speaker,
     }
+    if s.text is not None:
+        d["text"] = s.text
+    return d
 
 
 def iter_diarize(audio, workspace, *, diarizer, sample_rate=None) -> Iterator[dict]:

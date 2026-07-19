@@ -87,9 +87,12 @@ def test_lazy_seam_no_heavy_import_until_finish():
 
 
 def test_segments_carry_no_identity_type():
-    # Sanity on the contract type the engine emits (no embeddings/ids/text).
+    # Separation shape + the optional post-pass `text` (None for DiariZen). Never any identity field.
     s = Segment(0.0, 1.0, "speaker0")
-    assert {f for f in s.__dataclass_fields__} == {"start", "end", "local_speaker"}
+    assert {f for f in s.__dataclass_fields__} == {"start", "end", "local_speaker", "text"}
+    assert s.text is None   # DiariZen is separation-only; text stays None
+    for forbidden in ("voiceprint", "name", "embedding", "confidence", "decision"):
+        assert forbidden not in s.__dataclass_fields__
 
 
 # ── step 4: clip-length cap (RAM guard) ─────────────────────────────
